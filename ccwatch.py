@@ -59,7 +59,7 @@ HIT_THRESHOLD = 0.95
 CUSTOM_FALLBACK = (19_000, 100.0, 250)
 
 OFFICIAL_FILE = Path.home() / ".claude-monitor" / "statusline" / "latest.json"
-OFFICIAL_TTL = 600
+OFFICIAL_TTL = 600                     # older than this: still used, but shown with its age
 
 CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
 
@@ -283,11 +283,10 @@ def limits_for(plan, blocks, now):
 
 
 def read_official(now):
-    """Official 5h / 7d percentages, if a statusline capture exists and is fresh."""
+    """Official 5h / 7d percentages from the last statusline capture, however
+    old (usage only goes up until the reset). A window drops out once its
+    reset time has passed; then the local estimate takes over again."""
     try:
-        st = OFFICIAL_FILE.stat()
-        if time.time() - st.st_mtime > OFFICIAL_TTL:
-            return None
         d = json.loads(OFFICIAL_FILE.read_text())
     except (OSError, ValueError):
         return None
@@ -304,6 +303,27 @@ def read_official(now):
             continue
         out[name] = (min(float(pct), 100.0), reset)
     return out or None
+
+
+def official_age():
+    """Seconds since the statusline capture was written, or None."""
+    try:
+        return max(0.0, time.time() - OFFICIAL_FILE.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def official_note():
+    """'' when the capture is fresh, else how old it is, e.g. '25m ago'."""
+    age = official_age()
+    if age is None or age <= OFFICIAL_TTL:
+        return ""
+    m = int(age // 60)
+    if m < 60:
+        return f"{m}m ago"
+    if m < 48 * 60:
+        return f"{m // 60}h {m % 60:02d}m ago"
+    return f"{m // 1440}d ago"
 
 
 # ---------------------------------------------------------------- view
@@ -589,7 +609,8 @@ class View:
             pct_s = f"{pct:.1f}%"
             # the percentage always shows; the numbers shorten, then go
             detail = ""
-            opts = ((f"of 5h limit", "5h") if off and "5h" in off else
+            note = official_note()
+            opts = ((f"of 5h limit" + (f", {note}" if note else ""), "of 5h limit", "5h") if off and "5h" in off else
                     (f"{a['tokens']:,} / {tl:,} tokens", f"{a['tokens']:,} / {tl:,}"))
             for d in opts:
                 if len(pct_s) + 3 + len(d) <= w - 2:
@@ -674,7 +695,9 @@ class View:
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
             elif "header" in names:
-                src = ("limits: official" if read_official(now) else
+                off = read_official(now)
+                note = official_note()
+                src = ((f"limits: official, {note}" if note else "limits: official") if off and "5h" in off else
                        "limits: plan" if self.args.plan in PLANS else "limits: your P90")
                 if x0 + len(keys) + 3 + len(src) <= x0 + W:
                     self.put(h - 1, x0 + W - len(src), src, self.DIM)
@@ -733,14 +756,16 @@ class View:
     def usage_rows(self, now):
         a = self.snap["active"]
         tl, cl, ml = self.snap["limits"]
-        official = read_official(now)
-        if official:
+        official = read_official(now) or {}
+        detail = official_note() or "official"
+        off_rows = [(f"{name} limit", pct, 100, detail) for name, (pct, _) in official.items()]
+        if "5h" in official:
             # real numbers known: hide the local estimates
-            return [(f"{name} limit", pct, 100, "official") for name, (pct, _) in official.items()]
+            return off_rows
         rows = [("cost", a["cost"], cl, f"${a['cost']:.2f} / ${cl:.2f}"),
                 ("tokens", a["tokens"], tl, f"{a['tokens']:,} / {tl:,}"),
                 ("messages", a["msgs"], ml, f"{a['msgs']} / {ml}")]
-        return rows
+        return rows + off_rows
 
     def run(self):
         self.refresh_data(force=True)
@@ -808,9 +833,11 @@ def main():
             print("no active session")
             return
         left = int((a["end"] - now).total_seconds())
-        if off:
+        if off and "5h" in off:
+            note = official_note()
             print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
-                  + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items()))
+                  + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items())
+                  + (f"  ({note})" if note else ""))
             return
         print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
               f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  "
