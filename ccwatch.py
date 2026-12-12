@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""ccwatch: a quiet terminal monitor for Claude Code usage.
+
+Reads the Claude Code logs in ~/.claude/projects, groups usage into 5-hour
+session windows (same rules as claude-monitor) and shows the time left until
+the window resets as a big digital clock. No emojis, no icons.
+"""
+
+import argparse
+import curses
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SESSION = timedelta(hours=5)
+HISTORY = timedelta(days=8)          # how far back to read (for the P90 limits)
+RELOAD_EVERY = 10                     # seconds between log re-reads
+
+# $ per million tokens: (input, output, cache read). First matching prefix wins,
+# so list specific models before the family fallbacks. Cache writes cost
+# 1.25x input (5-minute cache) or 2x input (1-hour cache).
+# Source: Anthropic model price table (cached 2026-11-03).
+PRICES = [
+    ("claude-fable-5-2", (8.0, 40.0, 0.20)),
+    ("claude-mythos-5-2", (8.0, 40.0, 0.20)),
+    ("claude-fable-5", (10.0, 50.0, 1.0)),
+    ("claude-opus-5-5", (4.0, 20.0, 0.20)),
+    ("claude-opus-5", (5.0, 25.0, 0.5)),
+    ("claude-opus-4-8", (5.0, 25.0, 0.5)),
+    ("claude-opus-4-7", (5.0, 25.0, 0.5)),
+    ("claude-opus-4-6", (5.0, 25.0, 0.5)),
+    ("claude-opus-4-5", (5.0, 25.0, 0.5)),
+    ("claude-opus-4", (15.0, 75.0, 1.5)),       # 4.0 / 4.1
+    ("claude-3-opus", (15.0, 75.0, 1.5)),
+    ("claude-sonnet-5-5", (2.0, 10.0, 0.10)),
+    ("claude-sonnet-5", (2.0, 10.0, 0.2)),
+    ("claude-haiku-5-5", (0.10, 0.50, 0.01)),
+    ("claude-haiku-4-5", (1.0, 5.0, 0.1)),
+    ("claude-3-5-haiku", (0.8, 4.0, 0.08)),
+    ("claude-3-haiku", (0.25, 1.25, 0.03)),
+    # family fallbacks for anything newer or unlisted
+    ("fable", (8.0, 40.0, 0.20)),
+    ("opus", (4.0, 20.0, 0.20)),
+    ("sonnet", (3.0, 15.0, 0.3)),
+    ("haiku", (0.10, 0.50, 0.01)),
+]
+
+# Fixed plan limits per 5-hour window: tokens (input+output), cost, messages.
+PLANS = {
+    "pro":   (19_000, 18.0, 250),
+    "max5":  (88_000, 35.0, 1_000),
+    "max20": (220_000, 140.0, 2_000),
+}
+COMMON_TOKEN_LIMITS = (19_000, 88_000, 220_000, 880_000)
+HIT_THRESHOLD = 0.95
+CUSTOM_FALLBACK = (19_000, 100.0, 250)
+
+OFFICIAL_FILE = Path.home() / ".claude-monitor" / "statusline" / "latest.json"
+OFFICIAL_TTL = 600
+
+CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
+
+# Colour themes: accent (header, timeline), clock, ok, warn, bad.
+# Each colour is (256-colour number, 8-colour fallback); None = terminal default.
+C = curses
+THEMES = {
+    "default": ((51, C.COLOR_CYAN), (None, None), (77, C.COLOR_GREEN), (220, C.COLOR_YELLOW), (203, C.COLOR_RED)),
+    "mono":    ((None, None), (None, None), (None, None), (250, C.COLOR_WHITE), (None, None)),
+    "amber":   ((214, C.COLOR_YELLOW), (214, C.COLOR_YELLOW), (178, C.COLOR_YELLOW), (208, C.COLOR_YELLOW), (196, C.COLOR_RED)),
+    "green":   ((40, C.COLOR_GREEN), (46, C.COLOR_GREEN), (34, C.COLOR_GREEN), (148, C.COLOR_YELLOW), (160, C.COLOR_RED)),
+    "ocean":   ((39, C.COLOR_BLUE), (117, C.COLOR_CYAN), (43, C.COLOR_CYAN), (221, C.COLOR_YELLOW), (204, C.COLOR_RED)),
+    "nord":    ((110, C.COLOR_BLUE), (153, C.COLOR_WHITE), (108, C.COLOR_GREEN), (222, C.COLOR_YELLOW), (174, C.COLOR_RED)),
+    "dracula": ((141, C.COLOR_MAGENTA), (212, C.COLOR_MAGENTA), (84, C.COLOR_GREEN), (228, C.COLOR_YELLOW), (203, C.COLOR_RED)),
+    "sunset":  ((209, C.COLOR_RED), (223, C.COLOR_YELLOW), (180, C.COLOR_YELLOW), (215, C.COLOR_YELLOW), (167, C.COLOR_RED)),
+}
+
+
+def load_config():
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+# Big digits, 5 rows each.
+FONT = {
+    "0": ["█████", "█   █", "█   █", "█   █", "█████"],
+    "1": ["   █ ", "  ██ ", "   █ ", "   █ ", "  ███"],
+    "2": ["█████", "    █", "█████", "█    ", "█████"],
+    "3": ["█████", "    █", " ████", "    █", "█████"],
+    "4": ["█   █", "█   █", "█████", "    █", "    █"],
+    "5": ["█████", "█    ", "█████", "    █", "█████"],
+    "6": ["█████", "█    ", "█████", "█   █", "█████"],
+    "7": ["█████", "    █", "   █ ", "  █  ", "  █  "],
+    "8": ["█████", "█   █", "█████", "█   █", "█████"],
+    "9": ["█████", "█   █", "█████", "    █", "█████"],
+    ":": ["   ", " █ ", "   ", " █ ", "   "],
+    " ": ["  ", "  ", "  ", "  ", "  "],
+}
+
+
+# ---------------------------------------------------------------- data
+
+def model_family(model):
+    m = (model or "").lower()
+    for fam in ("fable", "opus", "sonnet", "haiku"):
+        if fam in m:
+            return fam
+    return "other"
+
+
+def price_for(model):
+    m = (model or "").lower()
+    for key, p in PRICES:
+        if m.startswith(key) or (key in ("fable", "opus", "sonnet", "haiku") and key in m):
+            return p
+    return None      # not a Claude model: don't guess
+
+
+def entry_cost(e):
+    p = price_for(e["model"])
+    if not p:
+        return 0.0
+    inp, out, read = p
+    write = e["cw1h"] * inp * 2 + (e["cw"] - e["cw1h"]) * inp * 1.25
+    return (e["in"] * inp + e["out"] * out + write + e["cr"] * read) / 1e6
+
+
+def parse_ts(s):
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+class Usage:
+    """Incrementally reads the JSONL logs and keeps deduplicated entries."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.offsets = {}        # file -> bytes already read
+        self.entries = []
+        self.seen = set()
+
+    def reload(self):
+        cutoff = datetime.now(timezone.utc) - HISTORY
+        for f in self.root.rglob("*.jsonl"):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff.timestamp():
+                continue
+            start = self.offsets.get(f, 0)
+            if st.st_size < start:     # file was rewritten
+                start = 0
+            if st.st_size == start:
+                continue
+            try:
+                with open(f, "rb") as fh:
+                    fh.seek(start)
+                    data = fh.read()
+            except OSError:
+                continue
+            end = data.rfind(b"\n")
+            if end < 0:
+                continue
+            self.offsets[f] = start + end + 1
+            for line in data[:end].splitlines():
+                self._add(line, cutoff)
+        self.entries = [e for e in self.entries if e["ts"] >= cutoff]
+        self.entries.sort(key=lambda e: e["ts"])
+
+    def _add(self, line, cutoff):
+        if b'"usage"' not in line:
+            return
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return
+        msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+        u = msg.get("usage") or d.get("usage")
+        if not isinstance(u, dict):
+            return
+        ts = parse_ts(d.get("timestamp"))
+        if not ts or ts < cutoff:
+            return
+        mid, rid = msg.get("id") or d.get("message_id"), d.get("requestId") or d.get("request_id")
+        if mid and rid:
+            key = f"{mid}:{rid}"
+            if key in self.seen:
+                return
+            self.seen.add(key)
+        e = {
+            "ts": ts,
+            "model": msg.get("model") or d.get("model") or "",
+            "in": u.get("input_tokens", 0) or 0,
+            "out": u.get("output_tokens", 0) or 0,
+            "cw": u.get("cache_creation_input_tokens", 0) or 0,
+            "cr": u.get("cache_read_input_tokens", 0) or 0,
+        }
+        cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
+        e["cw1h"] = min(e["cw"], cc.get("ephemeral_1h_input_tokens", 0) or 0)
+        if e["model"] == "<synthetic>" or not (e["in"] or e["out"] or e["cw"] or e["cr"]):
+            return
+        e["cost"] = entry_cost(e)
+        self.entries.append(e)
+
+
+def build_blocks(entries):
+    blocks = []
+    cur = None
+    for e in entries:
+        if cur is None or e["ts"] >= cur["end"] or e["ts"] - cur["last"] >= SESSION:
+            start = e["ts"]   # exact first-message time (Anthropic does not round to the hour)
+            cur = {"start": start, "end": start + SESSION, "last": e["ts"],
+                   "tokens": 0, "cost": 0.0, "msgs": 0, "models": {}}
+            blocks.append(cur)
+        cur["last"] = e["ts"]
+        cur["tokens"] += e["in"] + e["out"]
+        cur["cost"] += e["cost"]
+        cur["msgs"] += 1
+        fam = model_family(e["model"])
+        cur["models"][fam] = cur["models"].get(fam, 0) + e["in"] + e["out"]
+    return blocks
+
+
+def apply_official(blocks, entries, now):
+    """If the official 5h reset time is known, make the last block match the
+    real window (reset - 5h .. reset) instead of the guessed one."""
+    off = read_official(now)
+    reset = off and off.get("5h", (None, None))[1]
+    if not isinstance(reset, (int, float)):
+        return blocks, off
+    end = datetime.fromtimestamp(reset, timezone.utc)
+    start = end - SESSION
+    if end <= now:
+        return blocks, off
+    cur = {"start": start, "end": end, "last": start, "tokens": 0, "cost": 0.0,
+           "msgs": 0, "models": {}}
+    for e in entries:
+        if start <= e["ts"] < end:
+            cur["last"] = e["ts"]
+            cur["tokens"] += e["in"] + e["out"]
+            cur["cost"] += e["cost"]
+            cur["msgs"] += 1
+            fam = model_family(e["model"])
+            cur["models"][fam] = cur["models"].get(fam, 0) + e["in"] + e["out"]
+    past = [b for b in blocks if b["end"] <= now]
+    return past + [cur], off
+
+
+def percentile(vals, p):
+    vals = sorted(vals)
+    if not vals:
+        return 0
+    k = (len(vals) - 1) * p / 100
+    lo, hi = int(k), min(int(k) + 1, len(vals) - 1)
+    return vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
+
+
+def limits_for(plan, blocks, now):
+    if plan in PLANS:
+        return PLANS[plan]
+    done = [b for b in blocks if b["end"] <= now and b["tokens"] > 0]
+    hits = [b for b in done if any(b["tokens"] >= l * HIT_THRESHOLD for l in COMMON_TOKEN_LIMITS)]
+    if not hits:
+        return CUSTOM_FALLBACK
+    return (max(int(percentile([b["tokens"] for b in hits], 90)), CUSTOM_FALLBACK[0]),
+            percentile([b["cost"] for b in hits], 90),
+            int(percentile([b["msgs"] for b in hits], 90)))
+
+
+def read_official(now):
+    """Official 5h / 7d percentages, if a statusline capture exists and is fresh."""
+    try:
+        st = OFFICIAL_FILE.stat()
+        if time.time() - st.st_mtime > OFFICIAL_TTL:
+            return None
+        d = json.loads(OFFICIAL_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    rl = d.get("rate_limits", d)
+    out = {}
+    for key, name in (("five_hour", "5h"), ("seven_day", "7d")):
+        w = rl.get(key) if isinstance(rl, dict) else None
+        if not isinstance(w, dict):
+            continue
+        pct, reset = w.get("used_percentage"), w.get("resets_at")
+        if not isinstance(pct, (int, float)) or not 0 <= pct <= 101:
+            continue
+        if isinstance(reset, (int, float)) and now.timestamp() >= reset:
+            continue
+        out[name] = (min(float(pct), 100.0), reset)
+    return out or None
+
+
+# ---------------------------------------------------------------- view
+
+class View:
+    def __init__(self, scr, args):
+        self.scr = scr
+        self.args = args
+        self.tz = args.tzinfo
+        self.h24 = args.h24
+        self.usage = Usage(args.data)
+        self.last_load = 0
+        self.snap = None
+        curses.curs_set(0)
+        scr.nodelay(True)
+        scr.timeout(250)
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            self.bg = -1
+        except curses.error:
+            self.bg = curses.COLOR_BLACK
+        self.ACCENT, self.CLOCK, self.OK, self.WARN, self.BAD = (
+            curses.color_pair(i) for i in range(1, 6))
+        self.DIM = curses.A_DIM
+        self.BOLD = curses.A_BOLD
+        self.notice = ("", 0)
+        self.focus = args.focus
+        self.set_theme(args.theme)
+
+    def set_theme(self, name):
+        if name not in THEMES:
+            name = "default"
+        self.theme = name
+        rich = curses.COLORS >= 256
+        for i, (c256, c8) in enumerate(THEMES[name], 1):
+            c = c256 if rich else c8
+            curses.init_pair(i, -1 if c is None and self.bg == -1 else
+                             (curses.COLOR_WHITE if c is None else c), self.bg)
+
+    def next_theme(self):
+        names = list(THEMES)
+        self.set_theme(names[(names.index(self.theme) + 1) % len(names)])
+        cfg = load_config()
+        cfg["theme"] = self.theme
+        save_config(cfg)
+        self.notice = (f"theme: {self.theme}", time.time() + 2)
+
+    # ---- helpers
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        text = text[: max(0, w - x - (1 if y == h - 1 else 0))]
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def clock(self, dt, seconds=True):
+        dt = dt.astimezone(self.tz)
+        if self.h24:
+            return dt.strftime("%H:%M:%S" if seconds else "%H:%M")
+        s = dt.strftime("%I:%M:%S %p" if seconds else "%I:%M %p")
+        return s.lstrip("0")
+
+    def level(self, pct):
+        return self.OK if pct < 50 else self.WARN if pct < 80 else self.BAD
+
+    def bar(self, y, x, width, frac, attr, thick=False, height=1):
+        """Thin line bar, or a solid block bar `height` rows tall.
+        Thick bars fill in eighths of a cell so small amounts still show."""
+        frac = max(0.0, min(1.0, frac))
+        if not thick:
+            n = int(round(frac * width))
+            self.put(y, x, "━" * n, attr | self.BOLD)
+            self.put(y, x + n, "─" * (width - n), self.DIM)
+            return
+        eighths = int(round(frac * width * 8))
+        full, part = divmod(eighths, 8)
+        tip = " ▏▎▍▌▋▊▉"[part] if part and full < width else ""
+        empty = width - full - len(tip)
+        for k in range(height):
+            self.put(y + k, x, "█" * full + tip, attr)
+            self.put(y + k, x + full + len(tip), "░" * empty, self.DIM)
+
+    # ---- big clock
+    @staticmethod
+    def glyph_px(text):
+        """Width of text in font pixels (glyphs plus one-pixel gaps)."""
+        return sum(len(FONT.get(ch, FONT[" "])[0]) for ch in text) + len(text) - 1
+
+    def pick_font(self, text, max_h, max_w):
+        """Biggest font that fits: (rows per pixel, cols per pixel, half-block)."""
+        px = self.glyph_px(text)
+        best = None
+        for r in range(1, 9):
+            for c in range(r, 2 * r + 1):        # keep pixels roughly square
+                h, w = 5 * r, px * c
+                if h <= max_h and w <= max_w:
+                    cand = (h, w, (r, c, False))
+                    if best is None or cand[:2] > best[:2]:
+                        best = cand
+        if best:
+            return best
+        for c in (2, 1):                          # 3-row half-block font
+            if 3 <= max_h and px * c <= max_w:
+                return (3, px * c, (1, c, True))
+        if max_h >= 1:
+            return (1, len(text), None)           # plain text
+        return (0, 0, None)                       # doesn't fit at all
+
+    def big(self, y, x, text, font, attr):
+        if font is None:
+            self.put(y, x, text, attr)
+            return
+        r, c, half = font
+        rows = []
+        for row in range(5):
+            line = (" " * c).join("".join(ch * c for ch in FONT.get(t, FONT[" "])[row]) for t in text)
+            rows.append(line)
+        if half:
+            top_bottom = [(rows[0], rows[1]), (rows[2], rows[3]), (rows[4], " " * len(rows[4]))]
+            for i, (t, b) in enumerate(top_bottom):
+                line = "".join("█" if p != " " and q != " " else "▀" if p != " " else
+                               "▄" if q != " " else " " for p, q in zip(t, b))
+                self.put(y + i, x, line, attr)
+            return
+        for i, line in enumerate(rows):
+            for k in range(r):
+                self.put(y + i * r + k, x, line, attr)
+
+    # ---- data
+    def refresh_data(self, force=False):
+        if not force and time.time() - self.last_load < RELOAD_EVERY:
+            return
+        self.usage.reload()
+        self.last_load = time.time()
+        now = datetime.now(timezone.utc)
+        blocks = build_blocks(self.usage.entries)
+        limits = limits_for(self.args.plan, blocks, now)
+        blocks, _ = apply_official(blocks, self.usage.entries, now)
+        active = blocks[-1] if blocks and blocks[-1]["end"] > now else None
+        hour_ago = now - timedelta(hours=1)
+        recent = [e for e in self.usage.entries if e["ts"] >= hour_ago]
+        burn = sum(e["in"] + e["out"] for e in recent) / 60
+        cost_rate = sum(e["cost"] for e in recent) / 60
+        self.snap = {
+            "cost_rate": cost_rate,
+            "active": active,
+            "limits": limits,
+            "burn": burn,
+        }
+
+    # ---- drawing
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        now = datetime.now(timezone.utc)
+        s = self.snap
+        a = s["active"]
+        W = min(w - 4, 76)
+        x0 = max(2, (w - W) // 2)
+
+        if a:
+            left = max(0, int((a["end"] - now).total_seconds()))
+            hh, rem = divmod(left, 3600)
+            if self.focus:
+                # no seconds: round up so it reads 0:00 only at the reset
+                hh, mm = divmod((left + 59) // 60, 60)
+                text = f"{hh}:{mm:02d}"
+            else:
+                text = f"{hh}:{rem // 60:02d}:{rem % 60:02d}"
+            caption = "UNTIL RESET"
+            colour = self.BAD if left < 900 else self.WARN if left < 3600 else self.CLOCK
+        else:
+            text = self.clock(now, seconds=not self.focus).split(" ")[0]
+            caption = "NO ACTIVE SESSION"
+            colour = self.DIM
+
+        rows = self.usage_rows(now) if a else []
+        # Sections below the clock, least important last, with their heights
+        # (spaced, compact).
+        sections = [("header", 2, 2)]
+        if a:
+            sections.append(("timeline", 2, 2))
+        if rows:
+            sections.append(("bars", 2 * len(rows) - 1, len(rows)))
+        if a:
+            sections.append(("extras", 5, 3))
+
+        # Pick the layout: keep the clock at least 5 rows tall by first
+        # tightening the spacing, then dropping sections from the bottom.
+        # Focus mode (f) shows the clock alone.
+        footer = 1 if h >= 6 else 0
+        clock_w = w - 4
+        plans = []
+        if self.focus:
+            # focus mode: the clock plus one token line
+            sections = [("tokens", 3, 3)] if a else []
+        if sections:
+            for n in range(len(sections), 0, -1):
+                for compact in (False, True):
+                    keep = sections[:n]
+                    gap = 0 if compact else 1
+                    rest = sum(c if compact else sp for _, sp, c in keep) + gap * len(keep) + 2 + footer
+                    plans.append((keep, compact, rest))
+        plans.append(([], True, 1 + footer))
+        tried = [(keep, self.pick_font(text, h - rest, clock_w), compact, rest)
+                 for keep, compact, rest in plans]
+        chosen = tried[-1]                      # clock only
+        # aim for a 5-row clock, or as tall as the window's width allows
+        target = min(5, self.pick_font(text, h, clock_w)[0])
+        for i, (keep, font, compact, rest) in enumerate(tried[:-1]):
+            if font[0] >= target:
+                chosen = tried[i]
+                # spaced layout with a smallish clock: use compact spacing
+                # if that makes the clock bigger
+                if not compact and font[0] < 10 and tried[i + 1][2] and tried[i + 1][1][0] > font[0]:
+                    chosen = tried[i + 1]
+                break
+        keep, font, compact, rest = chosen
+        gap = 0 if compact else 1
+        if compact and keep and h - rest - font[0] >= len(keep):
+            gap, rest = 1, rest + len(keep)     # room for breathing space
+        names = [n for n, _, _ in keep]
+
+        # Too small for a big clock and the usage rows: one-line-per-item
+        # mini layout instead, so the percentages still show.
+        if font[2] is None and (self.focus or "bars" not in names):
+            self.draw_mini(h, w, text, colour, rows)
+            scr.refresh()
+            return
+
+        # centre everything vertically
+        total = rest + font[0] - footer
+        y = max(0, (h - footer - total) // 2)
+
+        if "header" in names:
+            self.put(y, x0, "CLAUDE USAGE", self.BOLD | self.ACCENT)
+            # drop the least useful parts of the right side until it fits
+            parts = [f"plan {self.args.plan}", self.args.tzname, self.clock(now)]
+            while parts and len("   ".join(parts)) > W - 15:
+                parts.pop(0)
+            right = "   ".join(parts)
+            self.put(y, x0 + W - len(right), right, self.DIM)
+            self.put(y + 1, x0, "─" * W, self.DIM)
+            y += 2 + gap
+
+        cx = max(0, (w - font[1]) // 2)
+        self.big(y, cx, text, font[2], colour | self.BOLD)
+        y += font[0] + (1 if font[2] else 0)
+        self.put(y, max(0, (w - len(caption)) // 2), caption, self.DIM)
+        y += 1 + gap
+
+        if "timeline" in names:
+            ls, le = self.clock(a["start"], False), self.clock(a["end"], False)
+            tw = W - len(ls) - len(le) - 2
+            frac = (now - a["start"]) / SESSION
+            self.put(y, x0, ls, self.DIM)
+            self.bar(y, x0 + len(ls) + 1, tw, frac, self.ACCENT)
+            pos = x0 + len(ls) + 1 + min(tw - 1, int(frac * tw))
+            self.put(y, pos, "┃", self.CLOCK | self.BOLD)
+            self.put(y, x0 + W - len(le), le, self.DIM)
+            info = f"started {ls}   resets {le}"
+            if len(info) <= W:
+                self.put(y + 1, x0 + (W - len(info)) // 2, info, self.DIM)
+            y += 2 + gap
+
+        lab = 10
+        step = 1 if compact else 2
+        if "tokens" in names:
+            tl = s["limits"][0]
+            pct = 100 * a["tokens"] / tl if tl else 0
+            off = read_official(now)
+            if off and "5h" in off:
+                pct = off["5h"][0]
+            # bar on top, as wide as the clock; numbers centred underneath
+            bw = min(font[1], w - 4)
+            if bw >= 6:
+                self.bar(y, max(0, (w - bw) // 2), bw, pct / 100, self.level(pct), thick=True, height=2)
+            pct_s = f"{pct:.1f}%"
+            # the percentage always shows; the numbers shorten, then go
+            detail = ""
+            opts = ((f"of 5h limit", "5h") if off and "5h" in off else
+                    (f"{a['tokens']:,} / {tl:,} tokens", f"{a['tokens']:,} / {tl:,}"))
+            for d in opts:
+                if len(pct_s) + 3 + len(d) <= w - 2:
+                    detail = d
+                    break
+            line_w = len(pct_s) + (3 + len(detail) if detail else 0)
+            tx = max(0, (w - line_w) // 2)
+            self.put(y + 2, tx, pct_s, self.level(pct) | self.BOLD)
+            if detail:
+                self.put(y + 2, tx + len(pct_s) + 3, detail, self.DIM)
+            y += 3 + gap
+
+        if "bars" in names:
+            # Row: name | bar | pct | used / limit. When narrow, the
+            # "used / limit" column goes first, so the percentage stays.
+            pct_w = 7
+            detail_w = max(len(r[3]) for r in rows) + 2
+            show_detail = W - lab - pct_w - detail_w >= 10
+            bw = W - lab - pct_w - (detail_w if show_detail else 0)
+            if show_detail:
+                bw = min(bw, W - lab - 28)
+            # too narrow for a useful bar: drop it, keep the percentage
+            show_bar = bw >= 6
+            for name, used, limit, detail in rows:
+                pct = 100 * used / limit if limit else 0
+                self.put(y, x0, name, self.BOLD)
+                if show_bar:
+                    self.bar(y, x0 + lab, bw, pct / 100, self.level(pct), thick=True)
+                    self.put(y, x0 + lab + bw + 1, f"{pct:5.1f}%", self.level(pct) | self.BOLD)
+                else:
+                    self.put(y, x0 + lab, f"{pct:.1f}%", self.level(pct) | self.BOLD)
+                if show_detail:
+                    self.put(y, x0 + W - len(detail), detail, self.DIM)
+                y += step
+            y += gap + (1 - step)
+
+        if "extras" in names:
+            tl, cl, _ = s["limits"]
+            total_t = sum(a["models"].values()) or 1
+            parts = sorted(a["models"].items(), key=lambda kv: -kv[1])
+            self.put(y, x0, "models", self.BOLD)
+            mx = x0 + lab
+            for fam, n in parts:
+                t = f"{fam} {100 * n / total_t:.0f}%"
+                self.put(y, mx, t)
+                mx += len(t) + 3
+            y += step
+            cost_rate = s["cost_rate"]
+            self.put(y, x0, "burn", self.BOLD)
+            burn = f"{s['burn']:,.0f} tokens/min"
+            if lab + len(burn) + 4 + 11 <= W:
+                burn += f"    ${cost_rate:.3f}/min"
+            self.put(y, x0 + lab, burn)
+            y += step
+            mins = []
+            off = read_official(now)
+            if off and "5h" in off:
+                # average pace of the real 5h % so far in this window
+                pct = off["5h"][0]
+                elapsed = (now - a["start"]).total_seconds() / 60
+                if pct > 0 and elapsed > 1:
+                    mins.append(max(0.0, 100 - pct) / (pct / elapsed))
+            elif s["burn"] > 0:
+                mins.append(max(0, tl - a["tokens"]) / s["burn"])
+            if cost_rate > 0 and not (off and "5h" in off):
+                mins.append(max(0, cl - a["cost"]) / cost_rate)
+            self.put(y, x0, "runs out", self.BOLD)
+            if mins:
+                out = now + timedelta(minutes=min(mins))
+                if out >= a["end"]:
+                    self.put(y, x0 + lab, "not before the reset", self.OK)
+                else:
+                    self.put(y, x0 + lab, f"around {self.clock(out, False)}", self.BAD | self.BOLD)
+            else:
+                self.put(y, x0 + lab, "-", self.DIM)
+
+        if footer:
+            keys = "q quit  r reload  t 12/24h  c colours  f focus"
+            if len(keys) > W:
+                keys = "q r t c f"
+            self.put(h - 1, x0, keys, self.DIM)
+            if time.time() < self.notice[1]:
+                self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
+            elif "header" in names:
+                src = ("limits: official" if read_official(now) else
+                       "limits: plan" if self.args.plan in PLANS else "limits: your P90")
+                if x0 + len(keys) + 3 + len(src) <= x0 + W:
+                    self.put(h - 1, x0 + W - len(src), src, self.DIM)
+        scr.refresh()
+
+    def draw_mini(self, h, w, text, colour, rows):
+        a = self.snap["active"]
+        avail = w - 2
+        lines = []                                   # (draw function), in priority order
+
+        caption = " until reset" if a else ""
+        if len(text) + len(caption) > avail:
+            caption = ""
+        lines.append(lambda y: (
+            self.put(y, (w - len(text) - len(caption)) // 2, text, colour | self.BOLD),
+            self.put(y, (w + len(text) - len(caption)) // 2, caption, self.DIM)))
+
+        if a:
+            short = {"cost": "cost", "tokens": "tok", "messages": "msg",
+                     "5h limit": "5h", "7d limit": "7d"}
+            pcts = [(name, 100 * used / limit if limit else 0) for name, used, limit, _ in rows]
+            # main figure: the official 5h % if known, else the token estimate
+            main = next((n for n in ("5h limit", "tokens") if any(m == n for m, _ in pcts)))
+            token_pct = next(p for n, p in pcts if n == main)
+            if self.focus:
+                pcts = [(main, token_pct)]
+            # widest labels that fit; bare percentages as a last resort
+            for labels, sep in ((None, "   "), (short, "  "), ({}, "  ")):
+                parts = [((labels or {}).get(n, n if labels is None else ""), p) for n, p in pcts]
+                txt = [(f"{l} " if l else "", f"{p:.1f}%") for l, p in parts]
+                width = sum(len(l) + len(v) for l, v in txt) + len(sep) * (len(txt) - 1)
+                if width <= avail:
+                    break
+
+            def pct_line(y, txt=txt, sep=sep, width=width, pcts=pcts):
+                x = max(0, (w - width) // 2)
+                for (l, v), (_, p) in zip(txt, pcts):
+                    self.put(y, x, l, self.DIM)
+                    self.put(y, x + len(l), v, self.level(p) | self.BOLD)
+                    x += len(l) + len(v) + len(sep)
+
+            def bar_line(y):
+                bw = min(avail, 60)
+                self.bar(y, (w - bw) // 2, bw, token_pct / 100, self.level(token_pct), thick=True)
+
+            if self.focus:
+                lines += [bar_line, pct_line]
+            else:
+                lines += [pct_line, bar_line]
+
+        lines = lines[:h]
+        y = max(0, (h - len(lines)) // 2)
+        for i, draw in enumerate(lines):
+            draw(y + i)
+
+    def usage_rows(self, now):
+        a = self.snap["active"]
+        tl, cl, ml = self.snap["limits"]
+        official = read_official(now)
+        if official:
+            # real numbers known: hide the local estimates
+            return [(f"{name} limit", pct, 100, "official") for name, (pct, _) in official.items()]
+        rows = [("cost", a["cost"], cl, f"${a['cost']:.2f} / ${cl:.2f}"),
+                ("tokens", a["tokens"], tl, f"{a['tokens']:,} / {tl:,}"),
+                ("messages", a["msgs"], ml, f"{a['msgs']} / {ml}")]
+        return rows
+
+    def run(self):
+        self.refresh_data(force=True)
+        while True:
+            self.refresh_data()
+            self.draw()
+            k = self.scr.getch()
+            if k in (ord("q"), ord("Q"), 27):
+                return
+            if k == curses.KEY_RESIZE:
+                self.scr.clear()
+            if k in (ord("r"), ord("R")):
+                self.refresh_data(force=True)
+            elif k in (ord("t"), ord("T")):
+                self.h24 = not self.h24
+            elif k in (ord("f"), ord("F")):
+                self.focus = not self.focus
+                self.scr.clear()            # full repaint on layout change
+            elif k in (ord("c"), ord("C")):
+                self.next_theme()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code usage.")
+    ap.add_argument("--plan", default="custom", choices=["custom", *PLANS],
+                    help="limits to compare against (default: custom = P90 of your past sessions)")
+    ap.add_argument("--tz", default=None, help="IANA timezone, e.g. Asia/Manila (default: system)")
+    ap.add_argument("--24h", dest="h24", action="store_true", help="24-hour clock")
+    ap.add_argument("--theme", choices=list(THEMES), default=None,
+                    help="colour theme (default: last one picked with the c key)")
+    ap.add_argument("--focus", action="store_true", help="start in clock-only mode (f key toggles)")
+    ap.add_argument("--themes", action="store_true", help="list colour themes and exit")
+    ap.add_argument("--data", default=str(Path.home() / ".claude" / "projects"),
+                    help="Claude Code logs folder")
+    ap.add_argument("--once", action="store_true", help="print a one-line summary and exit")
+    args = ap.parse_args()
+
+    if args.themes:
+        print("  ".join(THEMES))
+        return
+    if args.theme:
+        cfg = load_config()
+        cfg["theme"] = args.theme
+        save_config(cfg)
+    else:
+        args.theme = load_config().get("theme", "default")
+
+    if args.tz:
+        from zoneinfo import ZoneInfo
+        args.tzinfo = ZoneInfo(args.tz)
+        args.tzname = args.tz
+    else:
+        args.tzinfo = datetime.now().astimezone().tzinfo
+        args.tzname = datetime.now().astimezone().tzname()
+
+    if args.once:
+        u = Usage(args.data)
+        u.reload()
+        now = datetime.now(timezone.utc)
+        blocks = build_blocks(u.entries)
+        tl, cl, ml = limits_for(args.plan, blocks, now)
+        blocks, off = apply_official(blocks, u.entries, now)
+        a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
+        if not a:
+            print("no active session")
+            return
+        left = int((a["end"] - now).total_seconds())
+        if off:
+            print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
+                  + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items()))
+            return
+        print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
+              f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  "
+              f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
+              + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()))
+        return
+
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(lambda scr: View(scr, args).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())
