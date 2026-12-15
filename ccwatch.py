@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""ccwatch: a quiet terminal monitor for Claude Code usage.
+"""ccwatch: a quiet terminal monitor for Claude Code (and Codex) usage.
 
-Reads the Claude Code logs in ~/.claude/projects, groups usage into 5-hour
+Reads the Claude Code logs in ~/.claude/projects (or the Codex session logs in
+~/.codex/sessions with --codex), groups usage into 5-hour
 session windows (same rules as claude-monitor) and shows the time left until
 the window resets as a big digital clock. No emojis, no icons.
 """
@@ -63,6 +64,16 @@ OFFICIAL_TTL = 600                     # older than this: still used, but shown 
 
 CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
 
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+SOURCES = ("claude", "codex")
+# Which tool is being watched; for codex, the Usage object that holds the
+# latest official rate limits seen in its session logs.
+SOURCE = {"name": "claude", "usage": None}
+
+
+def default_data(source):
+    return str(CODEX_HOME / "sessions" if source == "codex" else Path.home() / ".claude" / "projects")
+
 # Colour themes: accent (header, timeline), clock, ok, warn, bad.
 # Each colour is (256-colour number, 8-colour fallback); None = terminal default.
 C = curses
@@ -117,7 +128,7 @@ def model_family(model):
     for fam in ("fable", "opus", "sonnet", "haiku"):
         if fam in m:
             return fam
-    return "other"
+    return m or "other"          # e.g. Codex models: show the model name
 
 
 def price_for(model):
@@ -178,11 +189,11 @@ class Usage:
                 continue
             self.offsets[f] = start + end + 1
             for line in data[:end].splitlines():
-                self._add(line, cutoff)
+                self._add(line, cutoff, f)
         self.entries = [e for e in self.entries if e["ts"] >= cutoff]
         self.entries.sort(key=lambda e: e["ts"])
 
-    def _add(self, line, cutoff):
+    def _add(self, line, cutoff, f=None):
         if b'"usage"' not in line:
             return
         try:
@@ -216,6 +227,91 @@ class Usage:
             return
         e["cost"] = entry_cost(e)
         self.entries.append(e)
+
+
+class CodexUsage(Usage):
+    """Reads the Codex rollout logs (~/.codex/sessions/YYYY/MM/DD/*.jsonl).
+
+    Each model reply writes an event_msg of type token_count with the
+    session's running total_token_usage and, when signed in with ChatGPT, the
+    official rate_limits (primary = 5h window, secondary = weekly)."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.state = {}          # file -> {"model", "total"}
+        self.rl = None           # latest rate_limits snapshot
+        self.rl_ts = None        # its timestamp (datetime)
+
+    def _add(self, line, cutoff, f=None):
+        if b'"turn_context"' not in line and b'"token_count"' not in line:
+            return
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return
+        p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
+        st = self.state.setdefault(f, {"model": "", "total": None})
+        if d.get("type") == "turn_context":
+            st["model"] = p.get("model") or st["model"]
+            return
+        if p.get("type") != "token_count":
+            return
+        ts = parse_ts(d.get("timestamp"))
+        if not ts:
+            return
+        rl = p.get("rate_limits")
+        if isinstance(rl, dict) and rl.get("limit_id") in (None, "codex") and \
+                (self.rl_ts is None or ts >= self.rl_ts):
+            self.rl, self.rl_ts = rl, ts
+        info = p.get("info") if isinstance(p.get("info"), dict) else {}
+        total, last = info.get("total_token_usage"), info.get("last_token_usage")
+        if not isinstance(total, dict):
+            return
+        # The same total can be reported more than once (e.g. a rate limit
+        # update): only count a reply when the running total goes up.
+        prev = st["total"]
+        st["total"] = total
+        key = lambda u: (u.get("input_tokens", 0) or 0) + (u.get("output_tokens", 0) or 0)
+        if prev is not None and key(total) == key(prev):
+            return
+        if prev is not None and key(total) > key(prev):
+            u = {k: (total.get(k, 0) or 0) - (prev.get(k, 0) or 0)
+                 for k in ("input_tokens", "cached_input_tokens", "output_tokens")}
+        else:                     # first event of the file, or the total was reset
+            u = last if isinstance(last, dict) else total
+        if ts < cutoff:
+            return
+        cached = u.get("cached_input_tokens", 0) or 0
+        e = {"ts": ts, "model": st["model"],
+             "in": max(0, (u.get("input_tokens", 0) or 0) - cached),   # OpenAI input includes cached
+             "out": u.get("output_tokens", 0) or 0,
+             "cw": 0, "cw1h": 0, "cr": cached, "cost": 0.0}
+        if e["in"] or e["out"] or e["cr"]:
+            self.entries.append(e)
+
+    def official(self):
+        """rate_limits in the statusline-file shape read_official() expects."""
+        if not self.rl:
+            return None
+        out = {}
+        for i, key in enumerate(("primary", "secondary")):
+            w = self.rl.get(key)
+            if not isinstance(w, dict):
+                continue
+            mins = w.get("window_minutes")
+            name = ("five_hour" if mins <= 360 else "seven_day") if isinstance(mins, (int, float)) else \
+                ("five_hour", "seven_day")[i]
+            reset = w.get("resets_at")
+            if not isinstance(reset, (int, float)) and isinstance(w.get("resets_in_seconds"), (int, float)):
+                reset = self.rl_ts.timestamp() + w["resets_in_seconds"]
+            out.setdefault(name, {"used_percentage": w.get("used_percent"), "resets_at": reset})
+        return {"rate_limits": out}
+
+
+def make_usage(source, data):
+    u = (CodexUsage if source == "codex" else Usage)(data)
+    SOURCE["name"], SOURCE["usage"] = source, u
+    return u
 
 
 def build_blocks(entries):
@@ -271,6 +367,12 @@ def percentile(vals, p):
 
 
 def limits_for(plan, blocks, now):
+    if SOURCE["name"] == "codex":
+        # Claude plan sizes mean nothing here: P90 of past windows, if any
+        done = [b["tokens"] for b in blocks if b["end"] <= now and b["tokens"] > 0]
+        tl = max(int(percentile(done, 90)), CUSTOM_FALLBACK[0]) if done else CUSTOM_FALLBACK[0]
+        msgs = [b["msgs"] for b in blocks if b["end"] <= now and b["msgs"] > 0]
+        return (tl, 0.0, int(percentile(msgs, 90)) if msgs else CUSTOM_FALLBACK[2])
     if plan in PLANS:
         return PLANS[plan]
     done = [b for b in blocks if b["end"] <= now and b["tokens"] > 0]
@@ -283,13 +385,19 @@ def limits_for(plan, blocks, now):
 
 
 def read_official(now):
-    """Official 5h / 7d percentages from the last statusline capture, however
-    old (usage only goes up until the reset). A window drops out once its
-    reset time has passed; then the local estimate takes over again."""
-    try:
-        d = json.loads(OFFICIAL_FILE.read_text())
-    except (OSError, ValueError):
-        return None
+    """Official 5h / 7d percentages from the last statusline capture (Claude)
+    or the last rate_limits in the session logs (Codex), however old (usage
+    only goes up until the reset). A window drops out once its reset time has
+    passed; then the local estimate takes over again."""
+    if SOURCE["name"] == "codex":
+        d = SOURCE["usage"].official() if SOURCE["usage"] else None
+        if not d:
+            return None
+    else:
+        try:
+            d = json.loads(OFFICIAL_FILE.read_text())
+        except (OSError, ValueError):
+            return None
     rl = d.get("rate_limits", d)
     out = {}
     for key, name in (("five_hour", "5h"), ("seven_day", "7d")):
@@ -307,6 +415,9 @@ def read_official(now):
 
 def official_age():
     """Seconds since the statusline capture was written, or None."""
+    if SOURCE["name"] == "codex":
+        u = SOURCE["usage"]
+        return max(0.0, time.time() - u.rl_ts.timestamp()) if u and u.rl_ts else None
     try:
         return max(0.0, time.time() - OFFICIAL_FILE.stat().st_mtime)
     except OSError:
@@ -334,7 +445,8 @@ class View:
         self.args = args
         self.tz = args.tzinfo
         self.h24 = args.h24
-        self.usage = Usage(args.data)
+        self.source = args.source
+        self.usage = make_usage(args.source, args.data or default_data(args.source))
         self.last_load = 0
         self.snap = None
         curses.curs_set(0)
@@ -371,6 +483,17 @@ class View:
         cfg["theme"] = self.theme
         save_config(cfg)
         self.notice = (f"theme: {self.theme}", time.time() + 2)
+
+    def next_source(self):
+        self.source = SOURCES[(SOURCES.index(self.source) + 1) % len(SOURCES)]
+        self.args.data = None             # --data was for the other tool
+        self.usage = make_usage(self.source, default_data(self.source))
+        self.refresh_data(force=True)
+        cfg = load_config()
+        cfg["source"] = self.source
+        save_config(cfg)
+        self.notice = (f"watching {self.source}", time.time() + 2)
+        self.scr.clear()
 
     # ---- helpers
     def put(self, y, x, text, attr=0):
@@ -564,9 +687,10 @@ class View:
         y = max(0, (h - footer - total) // 2)
 
         if "header" in names:
-            self.put(y, x0, "CLAUDE USAGE", self.BOLD | self.ACCENT)
+            self.put(y, x0, f"{self.source.upper()} USAGE", self.BOLD | self.ACCENT)
             # drop the least useful parts of the right side until it fits
-            parts = [f"plan {self.args.plan}", self.args.tzname, self.clock(now)]
+            parts = [f"plan {self.args.plan}"] if self.source == "claude" else []
+            parts += [self.args.tzname, self.clock(now)]
             while parts and len("   ".join(parts)) > W - 15:
                 parts.pop(0)
             right = "   ".join(parts)
@@ -661,7 +785,7 @@ class View:
             cost_rate = s["cost_rate"]
             self.put(y, x0, "burn", self.BOLD)
             burn = f"{s['burn']:,.0f} tokens/min"
-            if lab + len(burn) + 4 + 11 <= W:
+            if lab + len(burn) + 4 + 11 <= W and self.source == "claude":
                 burn += f"    ${cost_rate:.3f}/min"
             self.put(y, x0 + lab, burn)
             y += step
@@ -675,7 +799,7 @@ class View:
                     mins.append(max(0.0, 100 - pct) / (pct / elapsed))
             elif s["burn"] > 0:
                 mins.append(max(0, tl - a["tokens"]) / s["burn"])
-            if cost_rate > 0 and not (off and "5h" in off):
+            if cost_rate > 0 and cl and not (off and "5h" in off):
                 mins.append(max(0, cl - a["cost"]) / cost_rate)
             self.put(y, x0, "runs out", self.BOLD)
             if mins:
@@ -688,9 +812,9 @@ class View:
                 self.put(y, x0 + lab, "-", self.DIM)
 
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus"
+            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source"
             if len(keys) > W:
-                keys = "q r t c f"
+                keys = "q r t c f s"
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -698,7 +822,7 @@ class View:
                 off = read_official(now)
                 note = official_note()
                 src = ((f"limits: official, {note}" if note else "limits: official") if off and "5h" in off else
-                       "limits: plan" if self.args.plan in PLANS else "limits: your P90")
+                       "limits: plan" if self.args.plan in PLANS and self.source == "claude" else "limits: your P90")
                 if x0 + len(keys) + 3 + len(src) <= x0 + W:
                     self.put(h - 1, x0 + W - len(src), src, self.DIM)
         scr.refresh()
@@ -762,8 +886,8 @@ class View:
         if "5h" in official:
             # real numbers known: hide the local estimates
             return off_rows
-        rows = [("cost", a["cost"], cl, f"${a['cost']:.2f} / ${cl:.2f}"),
-                ("tokens", a["tokens"], tl, f"{a['tokens']:,} / {tl:,}"),
+        rows = [("cost", a["cost"], cl, f"${a['cost']:.2f} / ${cl:.2f}")] if self.source == "claude" else []
+        rows += [("tokens", a["tokens"], tl, f"{a['tokens']:,} / {tl:,}"),
                 ("messages", a["msgs"], ml, f"{a['msgs']} / {ml}")]
         return rows + off_rows
 
@@ -786,10 +910,16 @@ class View:
                 self.scr.clear()            # full repaint on layout change
             elif k in (ord("c"), ord("C")):
                 self.next_theme()
+            elif k in (ord("s"), ord("S")):
+                self.next_source()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code usage.")
+    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code and Codex usage.")
+    ap.add_argument("--source", choices=SOURCES, default=None,
+                    help="which tool to watch (default: last one picked with the s key, else claude)")
+    ap.add_argument("--codex", dest="source", action="store_const", const="codex", help="same as --source codex")
+    ap.add_argument("--claude", dest="source", action="store_const", const="claude", help="same as --source claude")
     ap.add_argument("--plan", default="custom", choices=["custom", *PLANS],
                     help="limits to compare against (default: custom = P90 of your past sessions)")
     ap.add_argument("--tz", default=None, help="IANA timezone, e.g. Asia/Manila (default: system)")
@@ -798,8 +928,8 @@ def main():
                     help="colour theme (default: last one picked with the c key)")
     ap.add_argument("--focus", action="store_true", help="start in clock-only mode (f key toggles)")
     ap.add_argument("--themes", action="store_true", help="list colour themes and exit")
-    ap.add_argument("--data", default=str(Path.home() / ".claude" / "projects"),
-                    help="Claude Code logs folder")
+    ap.add_argument("--data", default=None,
+                    help="logs folder (default: ~/.claude/projects, or ~/.codex/sessions for codex)")
     ap.add_argument("--once", action="store_true", help="print a one-line summary and exit")
     args = ap.parse_args()
 
@@ -812,6 +942,14 @@ def main():
         save_config(cfg)
     else:
         args.theme = load_config().get("theme", "default")
+    if args.source:
+        cfg = load_config()
+        cfg["source"] = args.source
+        save_config(cfg)
+    else:
+        args.source = load_config().get("source", "claude")
+        if args.source not in SOURCES:
+            args.source = "claude"
 
     if args.tz:
         from zoneinfo import ZoneInfo
@@ -822,7 +960,7 @@ def main():
         args.tzname = datetime.now().astimezone().tzname()
 
     if args.once:
-        u = Usage(args.data)
+        u = make_usage(args.source, args.data or default_data(args.source))
         u.reload()
         now = datetime.now(timezone.utc)
         blocks = build_blocks(u.entries)
@@ -840,8 +978,8 @@ def main():
                   + (f"  ({note})" if note else ""))
             return
         print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
-              f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  "
-              f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
+              + (f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  " if args.source == "claude" else "")
+              + f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
               + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()))
         return
 

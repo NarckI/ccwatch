@@ -1,7 +1,7 @@
 # ccwatch
 
-A quiet terminal monitor for Claude Code usage. It reads the local Claude Code
-logs (`~/.claude/projects`), groups usage into 5-hour windows and shows the time
+A quiet terminal monitor for Claude Code and Codex usage. It reads the local
+Claude Code logs (`~/.claude/projects`) or Codex session logs (`~/.codex/sessions`), groups usage into 5-hour windows and shows the time
 left until the window resets as a big digital clock. No emojis or icons.
 
 ```
@@ -11,10 +11,12 @@ ccwatch --24h           # 24-hour clock
 ccwatch --once          # one-line summary, for scripts
 ccwatch --focus         # clock only (f key toggles)
 ccwatch --theme amber   # colour theme (see --themes for the list)
+ccwatch --codex         # watch Codex instead of Claude Code (s key switches)
 ```
 
-Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line).
+Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line), `s` switch between Claude Code and Codex.
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
-The last theme you pick is saved in `~/.config/ccwatch/config.json`.
+For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
+The last theme and source you pick are saved in `~/.config/ccwatch/config.json`.
 
 Python 3.9+, standard library only. `./install.sh` links it to `~/.local/bin/ccwatch`.
