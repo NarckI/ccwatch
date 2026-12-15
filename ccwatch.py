@@ -309,6 +309,25 @@ class CodexUsage(Usage):
         return {"rate_limits": out}
 
 
+def subscription(usage):
+    if isinstance(usage, CodexUsage):
+        name = (usage.rl or {}).get("plan_type")
+    else:
+        try:
+            account = json.loads((usage.root.parent / ".credentials.json").read_text())
+            oauth = account.get("claudeAiOauth")
+            name = oauth.get("subscriptionType")
+            if name == "max":
+                tier = oauth.get("rateLimitTier")
+                if tier in ("default_claude_max_5x", "default_claude_max_20x"):
+                    return "Max " + tier.split("_")[-1]
+        except (OSError, ValueError, AttributeError):
+            return "Unknown"
+    if not isinstance(name, str) or not name.strip() or not name.isprintable():
+        return "Unknown"
+    return name.strip().replace("_", " ").title()
+
+
 def make_usage(source, data):
     u = (CodexUsage if source == "codex" else Usage)(data)
     SOURCE["name"], SOURCE["usage"] = source, u
@@ -512,9 +531,6 @@ class View:
     def next_source(self):
         self.set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)])
         self.refresh_all(force=True)
-        cfg = load_config()
-        cfg["source"] = self.mode
-        save_config(cfg)
         self.notice = (f"watching {self.mode}", time.time() + 2)
         self.scr.clear()
 
@@ -607,6 +623,7 @@ class View:
         if not force and time.time() - self.last_load < RELOAD_EVERY:
             return
         self.usage.reload()
+        self.cur["plan"] = subscription(self.usage)
         self.last_load = time.time()
         now = datetime.now(timezone.utc)
         blocks = build_blocks(self.usage.entries)
@@ -713,17 +730,20 @@ class View:
         if "header" in names:
             self.put(y, x0, f"{self.source.upper()} USAGE", self.BOLD | self.ACCENT)
             # drop the least useful parts of the right side until it fits
-            parts = [f"plan {self.args.plan}"] if self.source == "claude" else []
-            parts += [self.args.tzname, self.clock(now)]
+            parts = [f"Plan: {self.cur['plan']}", self.args.tzname, self.clock(now)]
             while parts and len("   ".join(parts)) > W - 15:
-                parts.pop(0)
+                parts.pop()
             right = "   ".join(parts)
             self.put(y, x0 + W - len(right), right, self.DIM)
             self.put(y + 1, x0, "─" * W, self.DIM)
             y += 2 + gap
 
-        if self.panel_mode and "header" not in names:
-            caption = f"{self.source.upper()}   {caption}"   # which tool, in the "both" view
+        if "header" not in names:
+            label = self.source.upper() + " " + self.cur["plan"]
+            if len(label) + 3 + len(caption) <= w:
+                caption = label + "   " + caption
+            elif self.panel_mode:
+                caption = label if len(label) <= w else self.source.upper()
         cx = max(0, (w - font[1]) // 2)
         self.big(y, cx, text, font[2], colour | self.BOLD)
         y += font[0] + (1 if font[2] else 0)
@@ -902,6 +922,8 @@ class View:
 
         caption = " until reset" if a else ""
         label = f"{self.source} " if self.panel_mode else ""   # which tool, in the "both" view
+        if len(label) + len(self.cur["plan"]) + 1 + len(text) <= avail:
+            label += self.cur["plan"] + " "
         if len(label) + len(text) + len(caption) > avail:
             caption = ""
         if len(label) + len(text) > avail:
@@ -995,20 +1017,21 @@ def once_line(source, args, data=None):
     """The --once summary for one tool."""
     u = make_usage(source, data or default_data(source))
     u.reload()
+    prefix = f"Plan: {subscription(u)}  "
     now = datetime.now(timezone.utc)
     blocks = build_blocks(u.entries)
     tl, cl, ml = limits_for(args.plan, blocks, now)
     blocks, off = apply_official(blocks, u.entries, now)
     a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
     if not a:
-        return "no active session"
+        return prefix + "no active session"
     left = int((a["end"] - now).total_seconds())
     if off and "5h" in off:
         note = official_note()
-        return (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
+        return prefix + (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
                 + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items())
                 + (f"  ({note})" if note else ""))
-    return (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
+    return prefix + (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
             + (f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  " if source == "claude" else "")
             + f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
             + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()))
@@ -1016,8 +1039,8 @@ def once_line(source, args, data=None):
 
 def main():
     ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code and Codex usage.")
-    ap.add_argument("--source", choices=MODES, default=None,
-                    help="which tool to watch (default: last one picked with the s key, else claude)")
+    ap.add_argument("--source", choices=MODES, default="both",
+                    help="which tool to watch (default: both)")
     ap.add_argument("--codex", dest="source", action="store_const", const="codex", help="same as --source codex")
     ap.add_argument("--claude", dest="source", action="store_const", const="claude", help="same as --source claude")
     ap.add_argument("--both", dest="source", action="store_const", const="both",
@@ -1044,15 +1067,6 @@ def main():
         save_config(cfg)
     else:
         args.theme = load_config().get("theme", "default")
-    if args.source:
-        cfg = load_config()
-        cfg["source"] = args.source
-        save_config(cfg)
-    else:
-        args.source = load_config().get("source", "claude")
-        if args.source not in MODES:
-            args.source = "claude"
-
     if args.tz:
         from zoneinfo import ZoneInfo
         args.tzinfo = ZoneInfo(args.tz)
