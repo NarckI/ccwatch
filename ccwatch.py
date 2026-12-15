@@ -66,6 +66,7 @@ CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
 
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 SOURCES = ("claude", "codex")
+MODES = SOURCES + ("both",)            # "both": the two side by side (or stacked)
 # Which tool is being watched; for codex, the Usage object that holds the
 # latest official rate limits seen in its session logs.
 SOURCE = {"name": "claude", "usage": None}
@@ -441,14 +442,12 @@ def official_note():
 
 class View:
     def __init__(self, scr, args):
-        self.scr = scr
+        self.scr = self.main = scr
         self.args = args
         self.tz = args.tzinfo
         self.h24 = args.h24
-        self.source = args.source
-        self.usage = make_usage(args.source, args.data or default_data(args.source))
-        self.last_load = 0
-        self.snap = None
+        self.panel_mode = False           # drawing one half of the "both" view
+        self.set_mode(args.source, args.data)
         curses.curs_set(0)
         scr.nodelay(True)
         scr.timeout(250)
@@ -484,15 +483,39 @@ class View:
         save_config(cfg)
         self.notice = (f"theme: {self.theme}", time.time() + 2)
 
+    # ---- sources: one panel per watched tool
+    def set_mode(self, mode, data=None):
+        """mode: claude, codex or both. --data only applies to a single source."""
+        self.mode = mode
+        names = SOURCES if mode == "both" else (mode,)
+        self.panels = [{"source": n, "snap": None, "last_load": 0,
+                        "usage": make_usage(n, data if data and len(names) == 1 else default_data(n))}
+                       for n in names]
+        self.use(self.panels[0])
+
+    def use(self, panel):
+        """Make `panel` the one refresh_data/draw work on."""
+        self.cur = panel
+        SOURCE["name"], SOURCE["usage"] = panel["source"], panel["usage"]
+
+    source = property(lambda self: self.cur["source"])
+    usage = property(lambda self: self.cur["usage"])
+    snap = property(lambda self: self.cur["snap"], lambda self, v: self.cur.__setitem__("snap", v))
+    last_load = property(lambda self: self.cur["last_load"],
+                         lambda self, v: self.cur.__setitem__("last_load", v))
+
+    def refresh_all(self, force=False):
+        for p in self.panels:
+            self.use(p)
+            self.refresh_data(force)
+
     def next_source(self):
-        self.source = SOURCES[(SOURCES.index(self.source) + 1) % len(SOURCES)]
-        self.args.data = None             # --data was for the other tool
-        self.usage = make_usage(self.source, default_data(self.source))
-        self.refresh_data(force=True)
+        self.set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)])
+        self.refresh_all(force=True)
         cfg = load_config()
-        cfg["source"] = self.source
+        cfg["source"] = self.mode
         save_config(cfg)
-        self.notice = (f"watching {self.source}", time.time() + 2)
+        self.notice = (f"watching {self.mode}", time.time() + 2)
         self.scr.clear()
 
     # ---- helpers
@@ -642,7 +665,7 @@ class View:
         # Pick the layout: keep the clock at least 5 rows tall by first
         # tightening the spacing, then dropping sections from the bottom.
         # Focus mode (f) shows the clock alone.
-        footer = 1 if h >= 6 else 0
+        footer = 1 if h >= 6 and not self.panel_mode else 0
         clock_w = w - 4
         plans = []
         if self.focus:
@@ -679,7 +702,8 @@ class View:
         # mini layout instead, so the percentages still show.
         if font[2] is None and (self.focus or "bars" not in names):
             self.draw_mini(h, w, text, colour, rows)
-            scr.refresh()
+            if not self.panel_mode:
+                scr.refresh()
             return
 
         # centre everything vertically
@@ -698,6 +722,8 @@ class View:
             self.put(y + 1, x0, "─" * W, self.DIM)
             y += 2 + gap
 
+        if self.panel_mode and "header" not in names:
+            caption = f"{self.source.upper()}   {caption}"   # which tool, in the "both" view
         cx = max(0, (w - font[1]) // 2)
         self.big(y, cx, text, font[2], colour | self.BOLD)
         y += font[0] + (1 if font[2] else 0)
@@ -825,7 +851,49 @@ class View:
                        "limits: plan" if self.args.plan in PLANS and self.source == "claude" else "limits: your P90")
                 if x0 + len(keys) + 3 + len(src) <= x0 + W:
                     self.put(h - 1, x0 + W - len(src), src, self.DIM)
-        scr.refresh()
+        if not self.panel_mode:
+            scr.refresh()
+
+    def draw_both(self):
+        """Claude and Codex in two panels: side by side when the terminal is
+        wide (cells are about twice as tall as wide), else one above the other."""
+        main = self.main
+        main.erase()
+        h, w = main.getmaxyx()
+        footer = 1 if h >= 6 else 0
+        ph = h - footer
+        if w >= 65 and w >= 3.2 * ph:
+            lw = (w - 1) // 2
+            regions = [(0, 0, ph, lw), (0, lw + 1, ph, w - lw - 1)]
+            for y in range(ph):
+                self.put(y, lw, "│", self.DIM)
+        else:
+            sep = 1 if ph >= 5 else 0
+            th = (ph - sep) // 2
+            regions = [(0, 0, th, w), (th + sep, 0, ph - sep - th, w)]
+            if sep:
+                self.put(th, 0, "─" * w, self.DIM)
+        regions = [r for r in regions if r[2] >= 1 and r[3] >= 1]
+        self.panel_mode = True
+        try:
+            for p, (y, x, rh, rw) in zip(self.panels, regions):
+                self.use(p)
+                try:
+                    self.scr = main.derwin(rh, rw, y, x)
+                except curses.error:
+                    continue
+                self.draw()
+        finally:
+            self.scr, self.panel_mode = main, False
+        if footer:
+            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source"
+            x0 = 2 if w > 40 else 0
+            if len(keys) > w - x0 - 1:
+                keys = "q r t c f s"
+            self.put(h - 1, x0, keys, self.DIM)
+            if time.time() < self.notice[1]:
+                self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
+        main.refresh()
 
     def draw_mini(self, h, w, text, colour, rows):
         a = self.snap["active"]
@@ -833,11 +901,16 @@ class View:
         lines = []                                   # (draw function), in priority order
 
         caption = " until reset" if a else ""
-        if len(text) + len(caption) > avail:
+        label = f"{self.source} " if self.panel_mode else ""   # which tool, in the "both" view
+        if len(label) + len(text) + len(caption) > avail:
             caption = ""
+        if len(label) + len(text) > avail:
+            label = ""
+        n = len(label) + len(text) + len(caption)
         lines.append(lambda y: (
-            self.put(y, (w - len(text) - len(caption)) // 2, text, colour | self.BOLD),
-            self.put(y, (w + len(text) - len(caption)) // 2, caption, self.DIM)))
+            self.put(y, (w - n) // 2, label, self.ACCENT),
+            self.put(y, (w - n) // 2 + len(label), text, colour | self.BOLD),
+            self.put(y, (w - n) // 2 + len(label) + len(text), caption, self.DIM)))
 
         if a:
             short = {"cost": "cost", "tokens": "tok", "messages": "msg",
@@ -892,17 +965,21 @@ class View:
         return rows + off_rows
 
     def run(self):
-        self.refresh_data(force=True)
+        self.refresh_all(force=True)
         while True:
-            self.refresh_data()
-            self.draw()
+            self.refresh_all()
+            if len(self.panels) > 1:
+                self.draw_both()
+            else:
+                self.use(self.panels[0])
+                self.draw()
             k = self.scr.getch()
             if k in (ord("q"), ord("Q"), 27):
                 return
             if k == curses.KEY_RESIZE:
                 self.scr.clear()
             if k in (ord("r"), ord("R")):
-                self.refresh_data(force=True)
+                self.refresh_all(force=True)
             elif k in (ord("t"), ord("T")):
                 self.h24 = not self.h24
             elif k in (ord("f"), ord("F")):
@@ -914,12 +991,37 @@ class View:
                 self.next_source()
 
 
+def once_line(source, args, data=None):
+    """The --once summary for one tool."""
+    u = make_usage(source, data or default_data(source))
+    u.reload()
+    now = datetime.now(timezone.utc)
+    blocks = build_blocks(u.entries)
+    tl, cl, ml = limits_for(args.plan, blocks, now)
+    blocks, off = apply_official(blocks, u.entries, now)
+    a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
+    if not a:
+        return "no active session"
+    left = int((a["end"] - now).total_seconds())
+    if off and "5h" in off:
+        note = official_note()
+        return (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
+                + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items())
+                + (f"  ({note})" if note else ""))
+    return (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
+            + (f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  " if source == "claude" else "")
+            + f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
+            + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code and Codex usage.")
-    ap.add_argument("--source", choices=SOURCES, default=None,
+    ap.add_argument("--source", choices=MODES, default=None,
                     help="which tool to watch (default: last one picked with the s key, else claude)")
     ap.add_argument("--codex", dest="source", action="store_const", const="codex", help="same as --source codex")
     ap.add_argument("--claude", dest="source", action="store_const", const="claude", help="same as --source claude")
+    ap.add_argument("--both", dest="source", action="store_const", const="both",
+                    help="watch Claude Code and Codex at the same time (same as --source both)")
     ap.add_argument("--plan", default="custom", choices=["custom", *PLANS],
                     help="limits to compare against (default: custom = P90 of your past sessions)")
     ap.add_argument("--tz", default=None, help="IANA timezone, e.g. Asia/Manila (default: system)")
@@ -948,7 +1050,7 @@ def main():
         save_config(cfg)
     else:
         args.source = load_config().get("source", "claude")
-        if args.source not in SOURCES:
+        if args.source not in MODES:
             args.source = "claude"
 
     if args.tz:
@@ -960,27 +1062,10 @@ def main():
         args.tzname = datetime.now().astimezone().tzname()
 
     if args.once:
-        u = make_usage(args.source, args.data or default_data(args.source))
-        u.reload()
-        now = datetime.now(timezone.utc)
-        blocks = build_blocks(u.entries)
-        tl, cl, ml = limits_for(args.plan, blocks, now)
-        blocks, off = apply_official(blocks, u.entries, now)
-        a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
-        if not a:
-            print("no active session")
-            return
-        left = int((a["end"] - now).total_seconds())
-        if off and "5h" in off:
-            note = official_note()
-            print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
-                  + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items())
-                  + (f"  ({note})" if note else ""))
-            return
-        print(f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
-              + (f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  " if args.source == "claude" else "")
-              + f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
-              + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()))
+        names = SOURCES if args.source == "both" else (args.source,)
+        for n in names:
+            line = once_line(n, args, args.data if len(names) == 1 else None)
+            print(f"{n:<7}{line}" if len(names) > 1 else line)
         return
 
     os.environ.setdefault("ESCDELAY", "25")

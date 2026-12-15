@@ -11,12 +11,14 @@ ccwatch --24h           # 24-hour clock
 ccwatch --once          # one-line summary, for scripts
 ccwatch --focus         # clock only (f key toggles)
 ccwatch --theme amber   # colour theme (see --themes for the list)
-ccwatch --codex         # watch Codex instead of Claude Code (s key switches)
+ccwatch --codex         # watch Codex instead of Claude Code
+ccwatch --both          # Claude Code and Codex at the same time
 ```
 
-Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line), `s` switch between Claude Code and Codex.
+Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line), `s` switch between Claude Code, Codex and both.
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
+With both, the two sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
 The last theme and source you pick are saved in `~/.config/ccwatch/config.json`.
 
 Python 3.9+, standard library only. `./install.sh` links it to `~/.local/bin/ccwatch`.
