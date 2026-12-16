@@ -9,14 +9,14 @@ ccwatch                 # watch all three tools
 ccwatch --claude --plan max5     # compare against fixed plan limits (pro, max5, max20)
 ccwatch --24h           # 24-hour clock
 ccwatch --once          # one-line summary, for scripts
-ccwatch --focus         # clock only (f key toggles)
+ccwatch --focus         # timer and usage limits (f key toggles)
 ccwatch --theme amber   # colour theme (see --themes for the list)
 ccwatch --codex         # watch Codex only
 ccwatch --copilot       # watch GitHub Copilot CLI only
 ccwatch --both          # Claude Code and Codex at the same time
 ```
 
-Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line), `s` cycle through active tools and groups.
+Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (timer with 5h and 7d gauges when both are available), `s` cycle through active tools and groups.
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
 Copilot appears only while the CLI session registry and a live process lock indicate an open session. The timer counts up from opening (oldest if several are open). Tokens excluding cache reads, calls and estimated AI credits cover the full history of the open conversations, including resumed work. Credit estimates use reported nano-AI units divided by one billion. The CLI's account.getQuota supplies the remaining monthly percentage when available, refreshed every minute. Custom data folders skip account queries. IDE chats are outside this integration.

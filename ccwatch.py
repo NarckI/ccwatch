@@ -883,6 +883,40 @@ class View:
         if inline:
             self.put(0, x + diameter + len(value) + 2, label, self.ACCENT)
 
+    def focus_limits(self, y, w, size, limits):
+        """Center the two official gauges, each with its own value and label."""
+        spacing = min(w // 2, max(10, size * 2 + 4))
+        for i, name in enumerate(("5h", "7d")):
+            pct = limits[name]
+            colour = self.level(pct)
+            center = (w - spacing) // 2 + i * spacing
+            self.circle(y, center - (size if size > 1 else 0), pct / 100, colour, size=size)
+            value = f"{pct:.1f}%"
+            label = f"{name} limit" if spacing >= 9 else name
+            self.put(y + size, center - len(value) // 2, value, colour | self.BOLD)
+            self.put(y + size + 1, center - len(label) // 2, label, self.DIM)
+
+    def compact_limits(self, h, w, limits, text, colour):
+        if h < 3:
+            for i, name in enumerate(("5h", "7d")):
+                pct = limits[name]
+                x = i * (w // 2)
+                self.circle(0, x, pct / 100, self.level(pct))
+                self.put(0, x + 1, name, self.DIM)
+                if h == 2:
+                    self.put(1, x, f"{pct:.1f}%", self.level(pct) | self.BOLD)
+                elif w >= 16:
+                    self.put(0, x + 4, f"{pct:.0f}%", self.level(pct) | self.BOLD)
+            return
+        clock_rows = int(h >= 5) + int(h >= 7)
+        size = min(9, (w - 2) // 4, h - clock_rows - 2)
+        y = (h - clock_rows - size - 2) // 2
+        if clock_rows:
+            self.put(y, (w - len(text)) // 2, text, colour | self.BOLD)
+        if clock_rows == 2:
+            self.put(y + 1, (w - 11) // 2, "UNTIL RESET", self.DIM)
+        self.focus_limits(y + clock_rows, w, size, limits)
+
     # ---- big clock
     @staticmethod
     def glyph_px(text):
@@ -1050,7 +1084,13 @@ class View:
         footer = 1 if h >= 6 and not self.panel_mode else 0
         clock_w = w - 4
         plans = []
-        if self.focus:
+        limits = {name.split()[0]: pct for name, pct, _, _ in rows
+                  if name in ("5h limit", "7d limit")}
+        paired = self.focus and len(limits) == 2 and w >= 14
+        if paired:
+            focus_size = min(9, (w - 4) // 4, max(3, h // 3))
+            sections = [("limits", focus_size + 2, focus_size + 2)]
+        elif self.focus:
             focus_size = min(9, max(3, h // 3))
             sections = [("tokens", focus_size, focus_size)] if a else []
         if sections:
@@ -1081,7 +1121,12 @@ class View:
         names = [n for n, _, _ in keep]
 
         # A clock-only layout would hide progress during a resize.
-        if a and (h <= 9 or w < 32 or not {"usage", "tokens"}.intersection(names)):
+        if paired and (h <= 9 or w < 32 or "limits" not in names):
+            self.compact_limits(h, w, limits, text, colour)
+            if not self.panel_mode:
+                scr.refresh()
+            return
+        if a and not paired and (h <= 9 or w < 32 or not {"usage", "tokens"}.intersection(names)):
             name, used, limit, _ = next(r for r in rows if r[0] in ("5h limit", "tokens"))
             pct = 100 * used / limit if limit else 0
             self.compact_gauge(h, w, pct, self.level(pct), f"{self.source} {name}", text)
@@ -1129,6 +1174,8 @@ class View:
 
         lab = 10
         step = 1 if compact else 2
+        if "limits" in names:
+            self.focus_limits(y, w, focus_size, limits)
         if "tokens" in names:
             tl = s["limits"][0]
             pct = 100 * a["tokens"] / tl if tl else 0
@@ -1388,7 +1435,7 @@ def main():
     ap.add_argument("--24h", dest="h24", action="store_true", help="24-hour clock")
     ap.add_argument("--theme", choices=list(THEMES), default=None,
                     help="colour theme (default: last one picked with the c key)")
-    ap.add_argument("--focus", action="store_true", help="start in clock-only mode (f key toggles)")
+    ap.add_argument("--focus", action="store_true", help="start in focus mode with timer and usage limits (f key toggles)")
     ap.add_argument("--themes", action="store_true", help="list colour themes and exit")
     ap.add_argument("--data", default=None,
                     help="logs folder for a single tool")
