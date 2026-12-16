@@ -83,3 +83,21 @@ class CopilotTests(unittest.TestCase):
                         self.assertEqual(circle.call_args.args[2:], (remaining / 100, colour))
                     self.assertIn((f"{remaining:.1f}%", colour | view.BOLD),
                                   [call.args[2:] for call in put.call_args_list])
+
+    def test_compact_circle_survives_resize(self):
+        view = watch.View.__new__(watch.View)
+        view.BOLD, view.DIM, view.ACCENT, view.CLOCK = 1, 2, 4, 8
+        for h in range(1, 13):
+            for w in range(1, 41):
+                cells = {}
+                def put(y, x, text, attr):
+                    self.assertTrue(0 <= y < h and 0 <= x <= w - len(text))
+                    cells.update({(y, x + i): c for i, c in enumerate(text)})
+                view.put = put
+                view.compact_gauge(h, w, 50, 16, "Copilot left", "1:23")
+                dots = {y for (y, x), c in cells.items() if "⠁" <= c <= "⣿"}
+                size = min(h, w // 2, 11)
+                if size >= 2:
+                    self.assertEqual(len(dots), size)
+                else:
+                    self.assertIn("◑", cells.values())

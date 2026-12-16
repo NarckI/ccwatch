@@ -798,7 +798,7 @@ class View:
         h, w = self.scr.getmaxyx()
         if y < 0 or y >= h or x >= w:
             return
-        text = text[: max(0, w - x - (1 if y == h - 1 else 0))]
+        text = text[: max(0, w - x)]
         try:
             self.scr.addstr(y, x, text, attr)
         except curses.error:
@@ -814,31 +814,65 @@ class View:
     def level(self, pct):
         return self.OK if pct < 50 else self.WARN if pct < 80 else self.BAD
 
-    def circle(self, y, x, frac, attr, large=False):
-        """Draw clockwise from noon in a single cell or a 6 by 3 ring."""
+    def circle(self, y, x, frac, attr, size=1):
+        """Draw clockwise from noon in a ring sized in terminal rows."""
         frac = max(0.0, min(1.0, frac))
-        if not large:
+        if size == 1:
             self.put(y, x, "○◔◑◕●"[round(frac * 4)], attr | self.BOLD)
             return
         # Each Braille cell holds two columns of four dots.
         bits = ((1, 8), (2, 16), (4, 32), (64, 128))
-        for row in range(3):
-            for col in range(6):
+        outer = size * 2
+        center = outer - 0.5
+        inner = outer * 0.64
+        for row in range(size):
+            for col in range(2 * size):
                 mask = 0
                 active = False
                 for dy, pair in enumerate(bits):
                     for dx, bit in enumerate(pair):
-                        u, v = 2 * col + dx - 5.5, 4 * row + dy - 5.5
+                        u, v = 2 * col + dx - center, 4 * row + dy - center
                         radius = math.hypot(u, v)
                         angle = (math.atan2(u, -v) / math.tau) % 1
-                        if 3.5 <= radius <= 6 and angle < frac:
+                        if inner <= radius <= outer and angle < frac:
                             mask |= bit
                             active = True
-                        elif 4.5 <= radius <= 5.4:
+                        elif outer * 0.77 <= radius <= outer * 0.94:
                             mask |= bit
                 if mask:
                     self.put(y + row, x + col, chr(0x2800 + mask),
                              attr | self.BOLD if active else self.DIM)
+
+    def compact_gauge(self, h, w, pct, colour, label, clock):
+        """Reserve the circle first, then fit the percentage and context."""
+        size = min(h, w // 2, 11)
+        if size < 2:
+            size = 1
+        diameter = 2 * size if size > 1 else 1
+        side = w - diameter - 1
+        values = (f"{pct:.1f}%", f"{pct:.0f}%")
+        inside = size >= 6 and side < len(values[0])
+        space = size if inside else side
+        value = next((v for v in values if len(v) <= space), "")
+        lines = []
+        if value and not inside:
+            if h >= 2 and len(label) <= side:
+                lines.append((label, self.ACCENT))
+            lines.append((value, colour | self.BOLD))
+            if h >= 3 and len(clock) <= side:
+                lines.append((clock, self.CLOCK | self.BOLD))
+        width = max((len(t) for t, _ in lines), default=0)
+        inline = h == 1 and width + len(label) + 1 <= side
+        if inline:
+            width += len(label) + 1
+        x = (w - diameter - (width + 1 if width else 0)) // 2
+        self.circle((h - size) // 2, x, pct / 100, colour, size=size)
+        if inside and value:
+            self.put(h // 2, (w - len(value)) // 2, value, colour | self.BOLD)
+        for i, (t, attr) in enumerate(lines):
+            self.put((h - len(lines)) // 2 + i, x + diameter + 1, t, attr)
+        if inline:
+            self.put(0, x + diameter + len(value) + 2, label, self.ACCENT)
 
     # ---- big clock
     @staticmethod
@@ -918,16 +952,12 @@ class View:
         quota = self.usage.quota
         if self.focus and quota:
             details = []
-        quota_h = (3 if height >= 6 and w >= 16 else 1) if quota else 0
+        quota_h = min(9, height // 2) if quota else 0
         details = details[:max(0, height - quota_h - (2 if height >= 5 else 1))]
-        if height == 1 and quota:
+        if quota and (h <= 9 or w < 32):
             remaining, _ = quota
-            pct = f"{remaining:.1f}%"
-            title = next((t for t in (f"COPILOT {clock}  ", "COPILOT ", "")
-                          if len(t) + len(pct) + 5 < w), "")
-            self.put(0, 0, title, self.ACCENT)
-            self.put(0, len(title), pct, self.level(100 - remaining) | self.BOLD)
-            self.put(0, len(title) + len(pct), " left", self.DIM)
+            self.compact_gauge(h, w, remaining, self.level(100 - remaining),
+                               "Copilot left", clock)
             if not self.panel_mode:
                 self.scr.refresh()
             return
@@ -946,13 +976,13 @@ class View:
             remaining, kind = quota
             colour = self.level(100 - remaining)
             pct = f"{remaining:.1f}%"
-            offset = 8 if quota_h == 3 else 2 if w >= len(pct) + 2 else 0
+            offset = quota_h * 2 + 2
             captions = (f"monthly {kind} left", "monthly left", "left")
             caption = next((t for t in captions if offset + len(pct) + len(t) + 3 <= w), "")
             width = offset + len(pct) + (3 + len(caption) if caption else 0)
             x = max(0, (w - width) // 2)
             if offset:
-                self.circle(row, x, remaining / 100, colour, large=quota_h == 3)
+                self.circle(row, x, remaining / 100, colour, size=quota_h)
             mid = row + quota_h // 2
             self.put(mid, x + offset, pct, colour | self.BOLD)
             self.put(mid, x + offset + len(pct) + 3, caption, self.DIM)
@@ -1001,19 +1031,19 @@ class View:
         if a:
             sections.append(("timeline", 2, 2))
         if rows:
-            sections.append(("usage", 3 * len(rows), len(rows)))
+            row_size = min(5, max(3, (h - 14) // len(rows)), max(3, (W - 19) // 2))
+            sections.append(("usage", row_size * len(rows), 3 * len(rows)))
         if a:
             sections.append(("extras", 5, 3))
 
         # Pick the layout: keep the clock at least 5 rows tall by first
         # tightening the spacing, then dropping sections from the bottom.
-        # Focus mode (f) shows the clock alone.
         footer = 1 if h >= 6 and not self.panel_mode else 0
         clock_w = w - 4
         plans = []
         if self.focus:
-            # focus mode: the clock plus one token line
-            sections = [("tokens", 3, 3)] if a else []
+            focus_size = min(9, max(3, h // 3))
+            sections = [("tokens", focus_size, focus_size)] if a else []
         if sections:
             for n in range(len(sections), 0, -1):
                 for compact in (False, True):
@@ -1041,10 +1071,11 @@ class View:
             gap, rest = 1, rest + len(keep)     # room for breathing space
         names = [n for n, _, _ in keep]
 
-        # Too small for a big clock and the usage rows: one-line-per-item
-        # mini layout instead, so the percentages still show.
-        if font[2] is None and (self.focus or "usage" not in names):
-            self.draw_mini(h, w, text, colour, rows)
+        # A clock-only layout would hide progress during a resize.
+        if a and (h <= 9 or w < 32 or not {"usage", "tokens"}.intersection(names)):
+            name, used, limit, _ = next(r for r in rows if r[0] in ("5h limit", "tokens"))
+            pct = 100 * used / limit if limit else 0
+            self.compact_gauge(h, w, pct, self.level(pct), f"{self.source} {name}", text)
             if not self.panel_mode:
                 scr.refresh()
             return
@@ -1095,7 +1126,7 @@ class View:
             off = read_official(now)
             if off and "5h" in off:
                 pct = off["5h"][0]
-            offset = 8 if w >= 16 else 2
+            offset = 2 * focus_size + 2
             pct_s = f"{pct:.1f}%"
             # the percentage always shows; the numbers shorten, then go
             detail = ""
@@ -1108,26 +1139,25 @@ class View:
                     break
             line_w = len(pct_s) + (3 + len(detail) if detail else 0)
             tx = max(0, (w - line_w - offset) // 2)
-            self.circle(y if offset == 8 else y + 1, tx, pct / 100, self.level(pct), large=offset == 8)
-            self.put(y + 1, tx + offset, pct_s, self.level(pct) | self.BOLD)
+            self.circle(y, tx, pct / 100, self.level(pct), size=focus_size)
+            self.put(y + focus_size // 2, tx + offset, pct_s, self.level(pct) | self.BOLD)
             if detail:
-                self.put(y + 1, tx + offset + len(pct_s) + 3, detail, self.DIM)
-            y += 3 + gap
+                self.put(y + focus_size // 2, tx + offset + len(pct_s) + 3, detail, self.DIM)
+            y += focus_size + gap
 
         if "usage" in names:
-            large = not compact and W >= lab + 15
-            offset = 8 if large else 2 if W >= lab + 9 else 0
+            size = 3 if compact else row_size
+            offset = size * 2 + 2
             show_detail = W >= lab + offset + 9 + max(len(r[3]) for r in rows)
             for name, used, limit, detail in rows:
                 pct = 100 * used / limit if limit else 0
-                mid = y + int(large)
+                mid = y + size // 2
                 self.put(mid, x0, name, self.BOLD)
-                if offset:
-                    self.circle(y, x0 + lab, pct / 100, self.level(pct), large=large)
+                self.circle(y, x0 + lab, pct / 100, self.level(pct), size=size)
                 self.put(mid, x0 + lab + offset, f"{pct:5.1f}%", self.level(pct) | self.BOLD)
                 if show_detail:
                     self.put(mid, x0 + W - len(detail), detail, self.DIM)
-                y += 1 if compact else 3
+                y += size
             y += gap
 
         if "extras" in names:
@@ -1233,60 +1263,6 @@ class View:
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
         main.refresh()
-
-    def draw_mini(self, h, w, text, colour, rows):
-        a = self.snap["active"]
-        avail = w - 2
-        lines = []                                   # (draw function), in priority order
-
-        caption = " until reset" if a else ""
-        label = f"{self.source} " if self.panel_mode else ""   # which tool, in the "both" view
-        if len(label) + len(self.cur["plan"]) + 1 + len(text) <= avail:
-            label += self.cur["plan"] + " "
-        if len(label) + len(text) + len(caption) > avail:
-            caption = ""
-        if len(label) + len(text) > avail:
-            label = ""
-        n = len(label) + len(text) + len(caption)
-        lines.append(lambda y: (
-            self.put(y, (w - n) // 2, label, self.ACCENT),
-            self.put(y, (w - n) // 2 + len(label), text, colour | self.BOLD),
-            self.put(y, (w - n) // 2 + len(label) + len(text), caption, self.DIM)))
-
-        if a:
-            short = {"cost": "cost", "tokens": "tok", "messages": "msg",
-                     "5h limit": "5h", "7d limit": "7d"}
-            pcts = [(name, 100 * used / limit if limit else 0) for name, used, limit, _ in rows]
-            # main figure: the official 5h % if known, else the token estimate
-            main = next((n for n in ("5h limit", "tokens") if any(m == n for m, _ in pcts)))
-            token_pct = next(p for n, p in pcts if n == main)
-            if self.focus:
-                pcts = [(main, token_pct)]
-            # widest labels that fit; bare percentages as a last resort
-            for labels, sep in ((None, "   "), (short, "  "), ({}, "  ")):
-                parts = [((labels or {}).get(n, n if labels is None else ""), p) for n, p in pcts]
-                txt = [(f"{l} " if l else "", f"{p:.1f}%") for l, p in parts]
-                width = sum(len(l) + len(v) for l, v in txt) + len(sep) * (len(txt) - 1)
-                if width <= avail:
-                    break
-
-            def pct_line(y, txt=txt, sep=sep, width=width, pcts=pcts):
-                offset = 2 if width + 2 <= avail else 0
-                x = max(0, (w - width - offset) // 2)
-                for (l, v), (name, p) in zip(txt, pcts):
-                    if offset and name == main:
-                        self.circle(y, x, p / 100, self.level(p))
-                        x += offset
-                    self.put(y, x, l, self.DIM)
-                    self.put(y, x + len(l), v, self.level(p) | self.BOLD)
-                    x += len(l) + len(v) + len(sep)
-
-            lines.append(pct_line)
-
-        lines = lines[:h]
-        y = max(0, (h - len(lines)) // 2)
-        for i, draw in enumerate(lines):
-            draw(y + i)
 
     def usage_rows(self, now):
         a = self.snap["active"]
