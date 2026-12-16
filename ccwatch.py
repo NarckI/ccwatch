@@ -852,7 +852,7 @@ class View:
                     self.put(y + row, x + col, chr(0x2800 + mask),
                              attr | self.BOLD if active else self.DIM)
 
-    def compact_gauge(self, h, w, pct, colour, label, clock):
+    def compact_gauge(self, h, w, pct, colour, label, clock, top=0):
         """Reserve the circle first, then fit the percentage and context."""
         size = min(h, w // 2, 11)
         if size < 2:
@@ -875,13 +875,13 @@ class View:
         if inline:
             width += len(label) + 1
         x = (w - diameter - (width + 1 if width else 0)) // 2
-        self.circle((h - size) // 2, x, pct / 100, colour, size=size)
+        self.circle(top + (h - size) // 2, x, pct / 100, colour, size=size)
         if inside and value:
-            self.put(h // 2, (w - len(value)) // 2, value, colour | self.BOLD)
+            self.put(top + h // 2, (w - len(value)) // 2, value, colour | self.BOLD)
         for i, (t, attr) in enumerate(lines):
-            self.put((h - len(lines)) // 2 + i, x + diameter + 1, t, attr)
+            self.put(top + (h - len(lines)) // 2 + i, x + diameter + 1, t, attr)
         if inline:
-            self.put(0, x + diameter + len(value) + 2, label, self.ACCENT)
+            self.put(top, x + diameter + len(value) + 2, label, self.ACCENT)
 
     def focus_limits(self, y, w, size, limits):
         """Center the two official gauges, each with its own value and label."""
@@ -896,6 +896,17 @@ class View:
             self.put(y + size, center - len(value) // 2, value, colour | self.BOLD)
             self.put(y + size + 1, center - len(label) // 2, label, self.DIM)
 
+    def focus_heading(self, y, w):
+        source = self.source.upper()
+        plan = self.cur.get("plan")
+        options = []
+        if plan and plan != "Unknown":
+            options.extend((f"{source} · {plan}", f"{source} {plan}"))
+        options.append(source)
+        label = next((t for t in options if len(t) <= w), "")
+        if label:
+            self.put(y, (w - len(label)) // 2, label, self.ACCENT | self.BOLD)
+
     def compact_limits(self, h, w, limits, text, colour):
         if h < 3:
             for i, name in enumerate(("5h", "7d")):
@@ -908,9 +919,13 @@ class View:
                 elif w >= 16:
                     self.put(0, x + 4, f"{pct:.0f}%", self.level(pct) | self.BOLD)
             return
+        heading = int(h >= 4)
         clock_rows = int(h >= 5) + int(h >= 7)
-        size = min(9, (w - 2) // 4, h - clock_rows - 2)
-        y = (h - clock_rows - size - 2) // 2
+        size = min(9, (w - 2) // 4, h - heading - clock_rows - 2)
+        y = (h - heading - clock_rows - size - 2) // 2
+        if heading:
+            self.focus_heading(y, w)
+            y += 1
         if clock_rows:
             self.put(y, (w - len(text)) // 2, text, colour | self.BOLD)
         if clock_rows == 2:
@@ -1089,7 +1104,7 @@ class View:
         paired = self.focus and len(limits) == 2 and w >= 14
         if paired:
             focus_size = min(9, (w - 4) // 4, max(3, h // 3))
-            sections = [("limits", focus_size + 2, focus_size + 2)]
+            sections = [("limits", focus_size + 2, 5)]
         elif self.focus:
             focus_size = min(9, max(3, h // 3))
             sections = [("tokens", focus_size, focus_size)] if a else []
@@ -1098,7 +1113,7 @@ class View:
                 for compact in (False, True):
                     keep = sections[:n]
                     gap = 0 if compact else 1
-                    rest = sum(c if compact else sp for _, sp, c in keep) + gap * len(keep) + 2 + footer
+                    rest = sum(c if compact else sp for _, sp, c in keep) + gap * len(keep) + 2 + footer + int(self.focus)
                     plans.append((keep, compact, rest))
         plans.append(([], True, 1 + footer))
         tried = [(keep, self.pick_font(text, h - rest, clock_w), compact, rest)
@@ -1129,7 +1144,12 @@ class View:
         if a and not paired and (h <= 9 or w < 32 or not {"usage", "tokens"}.intersection(names)):
             name, used, limit, _ = next(r for r in rows if r[0] in ("5h limit", "tokens"))
             pct = 100 * used / limit if limit else 0
-            self.compact_gauge(h, w, pct, self.level(pct), f"{self.source} {name}", text)
+            heading = self.focus and h >= 4 and w >= len(self.source)
+            if heading:
+                self.focus_heading(0, w)
+            self.compact_gauge(h - int(heading), w, pct, self.level(pct),
+                               name if heading else f"{self.source} {name}", text,
+                               top=int(heading))
             if not self.panel_mode:
                 scr.refresh()
             return
@@ -1149,7 +1169,10 @@ class View:
             self.put(y + 1, x0, "─" * W, self.DIM)
             y += 2 + gap
 
-        if "header" not in names:
+        if self.focus and a:
+            self.focus_heading(y, w)
+            y += 1
+        elif "header" not in names:
             label = self.source.upper() + " " + self.cur["plan"]
             if len(label) + 3 + len(caption) <= w:
                 caption = label + "   " + caption
@@ -1175,7 +1198,7 @@ class View:
         lab = 10
         step = 1 if compact else 2
         if "limits" in names:
-            self.focus_limits(y, w, focus_size, limits)
+            self.focus_limits(y, w, 3 if compact else focus_size, limits)
         if "tokens" in names:
             tl = s["limits"][0]
             pct = 100 * a["tokens"] / tl if tl else 0

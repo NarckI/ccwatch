@@ -16,7 +16,7 @@ class FocusTests(unittest.TestCase):
         view.OK, view.WARN, view.BAD = 1, 2, 4
         view.BOLD, view.DIM, view.ACCENT, view.CLOCK = 8, 16, 32, 64
         active = dict(end=datetime.now(timezone.utc) + watch.SESSION, tokens=50, msgs=1)
-        view.cur = dict(source="codex", plan="test",
+        view.cur = dict(source="codex", plan="Plus",
                         snap=dict(active=active, limits=(100, 100, 100)))
         grid = [[" "] * w for _ in range(h)]
 
@@ -36,11 +36,14 @@ class FocusTests(unittest.TestCase):
             self.assertLess(screen.index("5h"), screen.index("7d"))
             if h >= 2:
                 self.assertLess(screen.index("25.0%"), screen.index("95.0%"))
+            if h >= 4:
+                self.assertLess(screen.index("CODEX · Plus"), screen.index("25.0%"))
             if h >= 7:
                 self.assertLess(screen.index("UNTIL RESET"), screen.index("25.0%"))
 
     def test_no_weekly_reading(self):
         for official, expected in [({"5h": (25, None)}, "25.0%"), ({}, "50.0%")]:
             screen = self.render(24, 80, official)
+            self.assertIn("CODEX · Plus", screen)
             self.assertIn(expected, screen)
             self.assertNotIn("7d", screen)
