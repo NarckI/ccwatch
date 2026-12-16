@@ -237,23 +237,104 @@ class Usage:
         self.entries.append(e)
 
 
-class CopilotUsage(Usage):
-    """Copilot CLI usage records are per request. Checkpoints are cumulative."""
+def copilot_quota():
+    """Read the CLI's account allowance without opening a chat."""
+    msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "account.getQuota", "params": {}})
+    try:
+        result = subprocess.run(["copilot", "--headless", "--stdio"],
+                                input=f"Content-Length: {len(msg)}\r\n\r\n{msg}".encode(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+        payload = json.loads(result.stdout.split(b"\r\n\r\n", 1)[1])
+        quotas = payload["result"]["quotaSnapshots"]
+        for key, label in (("ai_credits", "AI credits"), ("premium_interactions", "premium")):
+            q = quotas.get(key)
+            if not q or q.get("isUnlimitedEntitlement") or not q.get("hasQuota", True):
+                continue
+            pct = q.get("remainingPercentage")
+            if isinstance(pct, (float, int)) and 0 <= pct <= 100:
+                return f"{pct:.1f}% monthly {label} left"
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError, AttributeError):
+        pass
+    return None
 
-    def reload(self):
-        super().reload()
-        self.open_session = False
+
+class CopilotSession:
+    """Incremental totals for one open CLI conversation."""
+
+    def __init__(self):
+        self.offset = self.tokens = self.nano = self.calls = 0
+        self.complete = True
+        self.seen = set()
+
+    def read(self, path):
+        try:
+            with path.open("rb") as stream:
+                if path.stat().st_size < self.offset:
+                    self.__init__()
+                stream.seek(self.offset)
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    self.offset += len(line)
+                    if b"session.usage_" not in line:
+                        continue
+                    try:
+                        self.add(json.loads(line))
+                    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                        continue
+        except OSError:
+            pass
+
+    def add(self, event):
+        data = event["data"]
+        if event["type"] == "session.usage_checkpoint":
+            # Cumulative checkpoints include subagent charges.
+            total = data.get("totalNanoAiu")
+            if isinstance(total, (int, float)) and total >= 0:
+                self.nano = int(total)
+                status = (data.get("accountingSnapshot") or {}).get("aiCreditsStatus")
+                self.complete = status in (None, "complete")
+            return
+        if event["type"] != "session.usage_record":
+            return
+        u = data["usage"]
+        key = event.get("id") or u.get("apiCallId")
+        if key and key in self.seen:
+            return
+        inp = int(u.get("inputTokens") or 0) - int(u.get("cacheReadTokens") or 0)
+        tokens = max(0, inp) + int(u.get("outputTokens") or 0)
+        nano = (u.get("copilotUsage") or {}).get("totalNanoAiu")
+        if key:
+            self.seen.add(key)
+        self.calls += 1
+        self.tokens += tokens
+        if isinstance(nano, (int, float)) and nano >= 0:
+            self.nano += int(nano)
+        else:
+            self.complete = False
+
+
+class CopilotUsage:
+    def __init__(self, root, live=None):
+        self.root = Path(root)
+        self.sessions = {}
+        self.live = live
+        self.quota = None
+        self.next_poll = 0
+
+    def open_sessions(self):
         try:
             sessions = json.loads((self.root.parent / "open-sessions-state.json").read_text())
         except (OSError, ValueError):
             return
         if not isinstance(sessions, dict):
             return
-        # Closed sessions can leave both state entries and stale lock files.
-        for session in sessions:
-            if not session or Path(session).name != session or session == "..":
+        for name, state in sessions.items():
+            if not name or Path(name).name != name or name == "..":
                 continue
-            for lock in (self.root / session).glob("inuse.*.lock"):
+            opened = parse_ts(state.get("openedAt")) if isinstance(state, dict) else None
+            path = self.root / name
+            for lock in path.glob("inuse.*.lock"):
                 try:
                     pid = int(lock.name.split(".")[1])
                     if pid <= 0:
@@ -261,29 +342,45 @@ class CopilotUsage(Usage):
                     os.kill(pid, 0)
                 except (OSError, ValueError, OverflowError):
                     continue
-                self.open_session = True
-                return
+                yield path, opened if opened and opened.tzinfo else None
+                break
 
-    def _add(self, line, cutoff, f=None):
-        try:
-            event = json.loads(line)
-            if event["type"] != "session.usage_record":
-                return
-            ts = parse_ts(event["timestamp"])
-            if not ts or not ts.tzinfo or ts < cutoff:
-                return
-            usage = event["data"]["usage"]
-            inp = int(usage.get("inputTokens") or 0)
-            out = int(usage.get("outputTokens") or 0)
-            cached = int(usage.get("cacheReadTokens") or 0)
-            key = event.get("id") or (f, line)
-            if key in self.seen:
-                return
-            self.seen.add(key)
-            self.entries.append({"ts": ts, "model": str(usage.get("model") or "unknown"),
-                                 "in": max(0, inp - cached), "out": out, "cost": 0.0})
-        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-            return
+    def poll(self):
+        self.quota = copilot_quota()
+
+    def reload(self):
+        opened = dict(self.open_sessions())
+        self.sessions = {path: self.sessions.get(path) or CopilotSession() for path in opened}
+        self.started = min((dt for dt in opened.values() if dt), default=None)
+        for path, session in self.sessions.items():
+            session.read(path / "events.jsonl")
+        if opened and self.live and time.monotonic() >= self.next_poll:
+            self.next_poll = time.monotonic() + LIVE_EVERY
+            if self.live == "once":
+                self.poll()
+            else:
+                threading.Thread(target=self.poll, daemon=True).start()
+
+    def lines(self, now, focus=False):
+        count = len(self.sessions)
+        label = "COPILOT  ELAPSED" if count == 1 else f"COPILOT  {count} OPEN · OLDEST"
+        clock = "OPEN"
+        if self.started:
+            elapsed = max(0, int((now - self.started).total_seconds()))
+            clock = f"{elapsed // 3600}:{elapsed % 3600 // 60:02d}"
+            if not focus:
+                clock += f":{elapsed % 60:02d}"
+        sessions = self.sessions.values()
+        tokens = sum(s.tokens for s in sessions)
+        calls = sum(s.calls for s in sessions)
+        credits = "AI credits unavailable"
+        if all(s.complete for s in sessions):
+            credits = f"~{sum(s.nano for s in sessions) / 1e9:,.4f} AI credits used"
+        details = [f"{tokens:,} tokens  {calls} {'call' if calls == 1 else 'calls'}", credits]
+        quota = self.quota
+        if quota:
+            details.append(quota)
+        return label, clock, details
 
 
 class CodexUsage(Usage):
@@ -478,7 +575,7 @@ def make_usage(source, data, live=None):
     # Live Codex polling only for the real logs, not a --data test folder.
     live = live if data == default_data(source) else None
     if source == "copilot":
-        u = CopilotUsage(data)
+        u = CopilotUsage(data, live)
     else:
         u = CodexUsage(data, live) if source == "codex" else Usage(data)
     SOURCE["name"], SOURCE["usage"] = source, u
@@ -787,8 +884,10 @@ class View:
         if not force and time.time() - self.last_load < RELOAD_EVERY:
             return
         self.usage.reload()
-        self.cur["plan"] = subscription(self.usage)
         self.last_load = time.time()
+        if self.source == "copilot":
+            return
+        self.cur["plan"] = subscription(self.usage)
         now = datetime.now(timezone.utc)
         blocks = build_blocks(self.usage.entries)
         limits = limits_for(self.args.plan, blocks, now)
@@ -806,28 +905,23 @@ class View:
         }
 
     def draw_copilot(self, h, w, now):
-        active = self.snap["active"]
-        label = "COPILOT  OPEN"
-        if active:
-            left = max(0, int((active["end"] - now).total_seconds()))
-            clock = f"{left // 3600}:{left % 3600 // 60:02d}"
-            if not self.focus:
-                clock += f":{left % 60:02d}"
-            label = "COPILOT  LOCAL 5H EST."
-        if not active or h < 3:
-            if active:
-                label = "COPILOT est. " + clock
-            self.put(h // 2, max(0, (w - len(label)) // 2), label, self.ACCENT)
+        label, clock, details = self.usage.lines(now, self.focus)
+        footer = h >= 6 and not self.panel_mode
+        height = h - int(footer)
+        if height < 5:
+            lines = [f"COPILOT  {clock} elapsed"] + details
+            for y, line in enumerate(lines[:height]):
+                self.put(y, max(0, (w - len(line)) // 2), line, self.ACCENT if not y else self.BOLD)
         else:
-            ch, cw, font = self.pick_font(clock, h - 2, w - 2)
-            y = (h - ch - 2) // 2
+            ch, cw, font = self.pick_font(clock, height - len(details) - 1, w - 2)
+            y = (height - ch - len(details) - 1) // 2
             self.put(y, max(0, (w - len(label)) // 2), label, self.ACCENT)
             self.big(y + 1, max(0, (w - cw) // 2), clock, font, self.CLOCK)
-            detail = f"{active['tokens']:,} tokens  {active['msgs']} calls"
-            self.put(y + ch + 1, max(0, (w - len(detail)) // 2), detail, self.BOLD)
+            for row, line in enumerate(details, y + ch + 1):
+                self.put(row, max(0, (w - len(line)) // 2), line, self.BOLD)
+        if footer:
+            self.put(h - 1, 1, "q quit  r reload  c colours  f focus  s source", self.DIM)
         if not self.panel_mode:
-            if h >= 6:
-                self.put(h - 1, 1, "q quit  r reload  c colours  f focus  s source", self.DIM)
             self.scr.refresh()
 
     # ---- drawing
@@ -1185,8 +1279,13 @@ class View:
 
     def visible(self):
         now = datetime.now(timezone.utc)
-        return [p for p in self.panels if (p["snap"]["active"]
-                and p["snap"]["active"]["end"] > now) or getattr(p["usage"], "open_session", False)]
+        def active(panel):
+            if panel["source"] == "copilot":
+                return bool(panel["usage"].sessions)
+            window = panel["snap"]["active"]
+            return window and window["end"] > now
+
+        return [p for p in self.panels if active(p)]
 
     def run(self):
         self.refresh_all(force=True)
@@ -1235,6 +1334,11 @@ def once_line(source, args, data=None):
     """The --once summary for one tool."""
     u = make_usage(source, data or default_data(source), "once")
     u.reload()
+    if source == "copilot":
+        if not u.sessions:
+            return None
+        label, clock, details = u.lines(datetime.now(timezone.utc))
+        return "  ".join([label.removeprefix("COPILOT  ").lower(), clock, *details])
     prefix = f"Plan: {subscription(u)}  "
     now = datetime.now(timezone.utc)
     blocks = build_blocks(u.entries)
@@ -1242,11 +1346,7 @@ def once_line(source, args, data=None):
     blocks, off = apply_official(blocks, u.entries, now)
     a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
     if not a:
-        return "open session" if getattr(u, "open_session", False) else None
-    if source == "copilot":
-        mins = int((a["end"] - now).total_seconds()) // 60
-        return (f"local 5h estimate {mins // 60}:{mins % 60:02d} left  "
-                f"{a['tokens']:,} tokens  {a['msgs']} calls")
+        return None
     left = int((a["end"] - now).total_seconds())
     if off and "5h" in off:
         note = official_note()

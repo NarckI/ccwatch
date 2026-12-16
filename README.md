@@ -19,7 +19,7 @@ ccwatch --both          # Claude Code and Codex at the same time
 Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line), `s` cycle through active tools and groups.
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
-Copilot reads `session.usage_record` events under `~/.copilot/session-state` (or `$COPILOT_HOME/session-state`). Its estimated five-hour window starts with the first recorded call. Token totals exclude cache reads. GitHub quota percentages and reset times are unavailable in these events. An open CLI session can also appear before its first call when the session registry and a live process lock are present. IDE chats are outside this integration.
+Copilot appears only while the CLI session registry and a live process lock indicate an open session. The timer counts up from opening (oldest if several are open). Tokens excluding cache reads, calls and estimated AI credits cover the full history of the open conversations, including resumed work. Credit estimates use reported nano-AI units divided by one billion. The CLI's account.getQuota supplies the remaining monthly percentage when available, refreshed every minute. Custom data folders skip account queries. IDE chats are outside this integration.
 
 Only tools with an open Copilot CLI session, an active local usage window or an ongoing official five-hour countdown appear. If none are active, ccwatch exits silently. This also applies to `--once`.
 
