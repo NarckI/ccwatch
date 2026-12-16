@@ -814,6 +814,15 @@ class View:
     def level(self, pct):
         return self.OK if pct < 50 else self.WARN if pct < 80 else self.BAD
 
+    def timer_bar(self, y, x, width, frac):
+        if width < 1:
+            return
+        frac = max(0.0, min(1.0, frac))
+        filled = round(frac * width)
+        self.put(y, x, "━" * filled, self.ACCENT | self.BOLD)
+        self.put(y, x + filled, "─" * (width - filled), self.DIM)
+        self.put(y, x + min(width - 1, int(frac * width)), "┃", self.CLOCK | self.BOLD)
+
     def circle(self, y, x, frac, attr, size=1):
         """Draw clockwise from noon in a ring sized in terminal rows."""
         frac = max(0.0, min(1.0, frac))
@@ -1111,7 +1120,7 @@ class View:
             ls, le = self.clock(a["start"], False), self.clock(a["end"], False)
             frac = (now - a["start"]) / SESSION
             self.put(y, x0, ls, self.DIM)
-            self.circle(y, x0 + W // 2, frac, self.ACCENT)
+            self.timer_bar(y, x0 + len(ls) + 1, W - len(ls) - len(le) - 2, frac)
             self.put(y, x0 + W - len(le), le, self.DIM)
             info = f"started {ls}   resets {le}"
             if len(info) <= W:
