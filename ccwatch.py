@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ccwatch: a quiet terminal monitor for Claude Code (and Codex) usage.
+"""ccwatch: a quiet terminal monitor for Claude Code, Codex and GitHub Copilot CLI usage.
 
 Reads the Claude Code logs in ~/.claude/projects (or the Codex session logs in
 ~/.codex/sessions with --codex), groups usage into 5-hour
@@ -69,14 +69,17 @@ OFFICIAL_TTL = 600                     # older than this: still used, but shown 
 CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
 
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-SOURCES = ("claude", "codex")
-MODES = SOURCES + ("both",)            # "both": the two side by side (or stacked)
+SOURCES = ("claude", "codex", "copilot")
+GROUPS = {"both": ("claude", "codex"), "all": SOURCES}
+MODES = SOURCES + ("all", "both")
 # Which tool is being watched; for codex, the Usage object that holds the
 # latest official rate limits seen in its session logs.
 SOURCE = {"name": "claude", "usage": None}
 
 
 def default_data(source):
+    if source == "copilot":
+        return str(Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state")
     return str(CODEX_HOME / "sessions" if source == "codex" else Path.home() / ".claude" / "projects")
 
 # Colour themes: accent (header, timeline), clock, ok, warn, bad.
@@ -232,6 +235,55 @@ class Usage:
             return
         e["cost"] = entry_cost(e)
         self.entries.append(e)
+
+
+class CopilotUsage(Usage):
+    """Copilot CLI usage records are per request. Checkpoints are cumulative."""
+
+    def reload(self):
+        super().reload()
+        self.open_session = False
+        try:
+            sessions = json.loads((self.root.parent / "open-sessions-state.json").read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(sessions, dict):
+            return
+        # Closed sessions can leave both state entries and stale lock files.
+        for session in sessions:
+            if not session or Path(session).name != session or session == "..":
+                continue
+            for lock in (self.root / session).glob("inuse.*.lock"):
+                try:
+                    pid = int(lock.name.split(".")[1])
+                    if pid <= 0:
+                        continue
+                    os.kill(pid, 0)
+                except (OSError, ValueError, OverflowError):
+                    continue
+                self.open_session = True
+                return
+
+    def _add(self, line, cutoff, f=None):
+        try:
+            event = json.loads(line)
+            if event["type"] != "session.usage_record":
+                return
+            ts = parse_ts(event["timestamp"])
+            if not ts or not ts.tzinfo or ts < cutoff:
+                return
+            usage = event["data"]["usage"]
+            inp = int(usage.get("inputTokens") or 0)
+            out = int(usage.get("outputTokens") or 0)
+            cached = int(usage.get("cacheReadTokens") or 0)
+            key = event.get("id") or (f, line)
+            if key in self.seen:
+                return
+            self.seen.add(key)
+            self.entries.append({"ts": ts, "model": str(usage.get("model") or "unknown"),
+                                 "in": max(0, inp - cached), "out": out, "cost": 0.0})
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            return
 
 
 class CodexUsage(Usage):
@@ -402,6 +454,8 @@ class CodexUsage(Usage):
 
 
 def subscription(usage):
+    if isinstance(usage, CopilotUsage):
+        return "Unknown"
     if isinstance(usage, CodexUsage):
         name = (usage.rl or {}).get("plan_type")
     else:
@@ -423,7 +477,10 @@ def subscription(usage):
 def make_usage(source, data, live=None):
     # Live Codex polling only for the real logs, not a --data test folder.
     live = live if data == default_data(source) else None
-    u = CodexUsage(data, live) if source == "codex" else Usage(data)
+    if source == "copilot":
+        u = CopilotUsage(data)
+    else:
+        u = CodexUsage(data, live) if source == "codex" else Usage(data)
     SOURCE["name"], SOURCE["usage"] = source, u
     return u
 
@@ -481,7 +538,7 @@ def percentile(vals, p):
 
 
 def limits_for(plan, blocks, now):
-    if SOURCE["name"] == "codex":
+    if SOURCE["name"] != "claude":
         # Claude plan sizes mean nothing here: P90 of past windows, if any
         done = [b["tokens"] for b in blocks if b["end"] <= now and b["tokens"] > 0]
         tl = max(int(percentile(done, 90)), CUSTOM_FALLBACK[0]) if done else CUSTOM_FALLBACK[0]
@@ -503,6 +560,8 @@ def read_official(now):
     or the last rate_limits in the session logs (Codex), however old (usage
     only goes up until the reset). A window drops out once its reset time has
     passed; then the local estimate takes over again."""
+    if SOURCE["name"] == "copilot":
+        return None
     if SOURCE["name"] == "codex":
         d = SOURCE["usage"].official() if SOURCE["usage"] else None
         if not d:
@@ -601,9 +660,9 @@ class View:
 
     # ---- sources: one panel per watched tool
     def set_mode(self, mode, data=None):
-        """mode: claude, codex or both. --data only applies to a single source."""
+        """Watch a single tool or a group. --data only applies to a single source."""
         self.mode = mode
-        names = SOURCES if mode == "both" else (mode,)
+        names = GROUPS.get(mode, (mode,))
         self.panels = []
         for n in names:
             root = data if data and len(names) == 1 else default_data(n)
@@ -746,12 +805,39 @@ class View:
             "burn": burn,
         }
 
+    def draw_copilot(self, h, w, now):
+        active = self.snap["active"]
+        label = "COPILOT  OPEN"
+        if active:
+            left = max(0, int((active["end"] - now).total_seconds()))
+            clock = f"{left // 3600}:{left % 3600 // 60:02d}"
+            if not self.focus:
+                clock += f":{left % 60:02d}"
+            label = "COPILOT  LOCAL 5H EST."
+        if not active or h < 3:
+            if active:
+                label = "COPILOT est. " + clock
+            self.put(h // 2, max(0, (w - len(label)) // 2), label, self.ACCENT)
+        else:
+            ch, cw, font = self.pick_font(clock, h - 2, w - 2)
+            y = (h - ch - 2) // 2
+            self.put(y, max(0, (w - len(label)) // 2), label, self.ACCENT)
+            self.big(y + 1, max(0, (w - cw) // 2), clock, font, self.CLOCK)
+            detail = f"{active['tokens']:,} tokens  {active['msgs']} calls"
+            self.put(y + ch + 1, max(0, (w - len(detail)) // 2), detail, self.BOLD)
+        if not self.panel_mode:
+            if h >= 6:
+                self.put(h - 1, 1, "q quit  r reload  c colours  f focus  s source", self.DIM)
+            self.scr.refresh()
+
     # ---- drawing
     def draw(self):
         scr = self.scr
         scr.erase()
         h, w = scr.getmaxyx()
         now = datetime.now(timezone.utc)
+        if self.source == "copilot":
+            return self.draw_copilot(h, w, now)
         s = self.snap
         a = s["active"]
         W = min(w - 4, 76)
@@ -979,29 +1065,35 @@ class View:
         if not self.panel_mode:
             scr.refresh()
 
-    def draw_both(self):
-        """Claude and Codex in two panels: side by side when the terminal is
-        wide (cells are about twice as tall as wide), else one above the other."""
+    def draw_panels(self, panels):
         main = self.main
         main.erase()
         h, w = main.getmaxyx()
-        footer = 1 if h >= 6 else 0
+        count = len(panels)
+        footer = int(h >= 6)
         ph = h - footer
-        if w >= 65 and w >= 3.2 * ph:
-            lw = (w - 1) // 2
-            regions = [(0, 0, ph, lw), (0, lw + 1, ph, w - lw - 1)]
-            for y in range(ph):
-                self.put(y, lw, "│", self.DIM)
-        else:
-            sep = 1 if ph >= 5 else 0
-            th = (ph - sep) // 2
-            regions = [(0, 0, th, w), (th + sep, 0, ph - sep - th, w)]
-            if sep:
-                self.put(th, 0, "─" * w, self.DIM)
-        regions = [r for r in regions if r[2] >= 1 and r[3] >= 1]
+        horizontal = w >= 33 * count - 1 and w >= 1.6 * count * ph
+        span = w if horizontal else ph
+        gap = int(span >= 3 * count - 1)
+        usable = span - gap * (count - 1)
+        regions = []
+        for i in range(count):
+            start = usable * i // count + gap * i
+            size = usable * (i + 1) // count - usable * i // count
+            if horizontal:
+                regions.append((0, start, ph, size))
+                if i and gap:
+                    for y in range(ph):
+                        self.put(y, start - 1, "│", self.DIM)
+            else:
+                regions.append((start, 0, size, w))
+                if i and gap:
+                    self.put(start - 1, 0, "─" * w, self.DIM)
         self.panel_mode = True
         try:
-            for p, (y, x, rh, rw) in zip(self.panels, regions):
+            for p, (y, x, rh, rw) in zip(panels, regions):
+                if not rh or not rw:
+                    continue
                 self.use(p)
                 try:
                     self.scr = main.derwin(rh, rw, y, x)
@@ -1093,8 +1185,8 @@ class View:
 
     def visible(self):
         now = datetime.now(timezone.utc)
-        return [p for p in self.panels if p["snap"]["active"]
-                and p["snap"]["active"]["end"] > now]
+        return [p for p in self.panels if (p["snap"]["active"]
+                and p["snap"]["active"]["end"] > now) or getattr(p["usage"], "open_session", False)]
 
     def run(self):
         self.refresh_all(force=True)
@@ -1117,7 +1209,7 @@ class View:
             if not visible:
                 return
             if len(visible) > 1:
-                self.draw_both()
+                self.draw_panels(visible)
             else:
                 self.use(visible[0])
                 self.draw()
@@ -1150,7 +1242,11 @@ def once_line(source, args, data=None):
     blocks, off = apply_official(blocks, u.entries, now)
     a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
     if not a:
-        return None
+        return "open session" if getattr(u, "open_session", False) else None
+    if source == "copilot":
+        mins = int((a["end"] - now).total_seconds()) // 60
+        return (f"local 5h estimate {mins // 60}:{mins % 60:02d} left  "
+                f"{a['tokens']:,} tokens  {a['msgs']} calls")
     left = int((a["end"] - now).total_seconds())
     if off and "5h" in off:
         note = official_note()
@@ -1164,9 +1260,11 @@ def once_line(source, args, data=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code and Codex usage.")
-    ap.add_argument("--source", choices=MODES, default="both",
-                    help="which tool to watch (default: both)")
+    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code, Codex and GitHub Copilot CLI usage.")
+    ap.add_argument("--source", choices=MODES, default="all",
+                    help="which tool to watch (default: all)")
+    ap.add_argument("--copilot", dest="source", action="store_const", const="copilot", help="watch GitHub Copilot CLI")
+    ap.add_argument("--all", dest="source", action="store_const", const="all", help="watch all three tools")
     ap.add_argument("--codex", dest="source", action="store_const", const="codex", help="same as --source codex")
     ap.add_argument("--claude", dest="source", action="store_const", const="claude", help="same as --source claude")
     ap.add_argument("--both", dest="source", action="store_const", const="both",
@@ -1180,7 +1278,7 @@ def main():
     ap.add_argument("--focus", action="store_true", help="start in clock-only mode (f key toggles)")
     ap.add_argument("--themes", action="store_true", help="list colour themes and exit")
     ap.add_argument("--data", default=None,
-                    help="logs folder (default: ~/.claude/projects, or ~/.codex/sessions for codex)")
+                    help="logs folder for a single tool")
     ap.add_argument("--once", action="store_true", help="print a one-line summary and exit")
     args = ap.parse_args()
 
@@ -1202,12 +1300,12 @@ def main():
         args.tzname = datetime.now().astimezone().tzname()
 
     if args.once:
-        names = SOURCES if args.source == "both" else (args.source,)
+        names = GROUPS.get(args.source, (args.source,))
         for n in names:
             line = once_line(n, args, args.data if len(names) == 1 else None)
             if line is None:
                 continue
-            print(f"{n:<7}{line}" if len(names) > 1 else line)
+            print(f"{n:<8}{line}" if len(names) > 1 else line)
         return
 
     os.environ.setdefault("ESCDELAY", "25")
