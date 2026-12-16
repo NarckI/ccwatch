@@ -16,7 +16,7 @@ ccwatch --copilot       # watch GitHub Copilot CLI only
 ccwatch --both          # Claude Code and Codex at the same time
 ```
 
-Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (AI tool and detected plan above the timer, with 5h and 7d gauges when both are available), `s` cycle through active tools and groups.
+Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (AI tool and detected plan above the timer, with 5h and 7d gauges when both are available), `s` cycle through active tools and groups, `-` / `+` shrink or grow the terminal window to the next preset (`1` small, `2` medium, `3` large; sized for the number of tools shown; works in GNOME Terminal, xterm and Konsole, not when the window is maximized or tiled).
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
 Copilot appears only while the CLI session registry and a live process lock indicate an open session. The timer counts up from opening (oldest if several are open). Tokens excluding cache reads, calls and estimated AI credits cover the full history of the open conversations, including resumed work. Credit estimates use reported nano-AI units divided by one billion. The CLI's account.getQuota supplies the remaining monthly percentage when available, refreshed every minute. Custom data folders skip account queries. IDE chats are outside this integration.

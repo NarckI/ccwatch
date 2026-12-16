@@ -73,6 +73,10 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 SOURCES = ("claude", "codex", "copilot")
 GROUPS = {"both": ("claude", "codex"), "all": SOURCES}
 MODES = SOURCES + ("all", "both")
+# Window presets per panel (cols, rows); panels sit side by side, so the
+# width scales with the number shown. Small: ring, % and time left. Medium:
+# adds header, timeline and 5h/7d rows. Large: big clock, models and burn rate.
+WINDOW_SIZES = ((33, 9), (37, 16), (49, 30))
 # Which tool is being watched; for codex, the Usage object that holds the
 # latest official rate limits seen in its session logs.
 SOURCE = {"name": "claude", "usage": None}
@@ -793,6 +797,34 @@ class View:
         self.notice = (f"watching {self.mode}", time.time() + 2)
         self.scr.clear()
 
+    def window_sizes(self):
+        """Terminal sizes (cols, rows) for the small/medium/large presets."""
+        n = max(1, len(self.visible()))
+        return [(n * cols + n - 1, rows) for cols, rows in WINDOW_SIZES]
+
+    def resize_window(self, step=0, preset=None):
+        """Ask the terminal to resize itself (xterm CSI 8 t; GNOME Terminal,
+        xterm, Konsole). Maximized or tiled windows ignore it."""
+        sizes = self.window_sizes()
+        if preset is None:
+            h, w = self.main.getmaxyx()
+            # Compare by rows first: "-" is mainly a shorter window.
+            if step > 0:
+                preset = next((i for i, (c, r) in enumerate(sizes) if (r, c) > (h, w)), None)
+            else:
+                preset = next((i for i in reversed(range(len(sizes)))
+                               if sizes[i][::-1] < (h, w)), None)
+            if preset is None:
+                self.notice = ("largest size" if step > 0 else "smallest size", time.time() + 2)
+                return
+        cols, rows = sizes[preset]
+        try:
+            os.write(sys.stdout.fileno(), f"\x1b[8;{rows};{cols}t".encode())
+        except OSError:
+            pass
+        name = ("small", "medium", "large")[preset]
+        self.notice = (f"size: {name} {cols}x{rows}", time.time() + 2)
+
     # ---- helpers
     def put(self, y, x, text, attr=0):
         h, w = self.scr.getmaxyx()
@@ -1283,9 +1315,9 @@ class View:
                 self.put(y, x0 + lab, "-", self.DIM)
 
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source"
+            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  +/- size"
             if len(keys) > W:
-                keys = "q r t c f s"
+                keys = "q r t c f s +-"
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -1337,10 +1369,10 @@ class View:
         finally:
             self.scr, self.panel_mode = main, False
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source"
+            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  +/- size"
             x0 = 2 if w > 40 else 0
             if len(keys) > w - x0 - 1:
-                keys = "q r t c f s"
+                keys = "q r t c f s +-"
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -1411,6 +1443,12 @@ class View:
                 self.next_theme()
             elif k in (ord("s"), ord("S")):
                 self.next_source()
+            elif k in (ord("+"), ord("=")):
+                self.resize_window(1)
+            elif k in (ord("-"), ord("_")):
+                self.resize_window(-1)
+            elif k in (ord("1"), ord("2"), ord("3")):
+                self.resize_window(preset=k - ord("1"))
 
 
 def once_line(source, args, data=None):
