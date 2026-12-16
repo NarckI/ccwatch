@@ -11,7 +11,10 @@ import argparse
 import curses
 import json
 import os
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +22,7 @@ from pathlib import Path
 SESSION = timedelta(hours=5)
 HISTORY = timedelta(days=8)          # how far back to read (for the P90 limits)
 RELOAD_EVERY = 10                     # seconds between log re-reads
+LIVE_EVERY = 60                       # seconds between live Codex rate-limit polls
 
 # $ per million tokens: (input, output, cache read). First matching prefix wins,
 # so list specific models before the family fallbacks. Cache writes cost
@@ -237,11 +241,97 @@ class CodexUsage(Usage):
     session's running total_token_usage and, when signed in with ChatGPT, the
     official rate_limits (primary = 5h window, secondary = weekly)."""
 
-    def __init__(self, root):
+    def __init__(self, root, live=None):
         super().__init__(root)
         self.state = {}          # file -> {"model", "total"}
         self.rl = None           # latest rate_limits snapshot
         self.rl_ts = None        # its timestamp (datetime)
+        # The logs only get a new rate_limits snapshot when a local session
+        # gets a reply, so usage from elsewhere (threads that keep no log,
+        # other devices, cloud tasks) would only show up after the next local
+        # message. live = "bg" polls `codex app-server` in a thread every
+        # LIVE_EVERY s, "once" asks once per reload, None never asks.
+        self.live_mode = live if shutil.which("codex") else None
+        self.live = None         # (rl, ts) from the last successful poll
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def fetch_live(self, timeout=15):
+        """Ask `codex app-server` (stdio JSON-RPC) for account/rateLimits/read,
+        the call Codex's own UI polls. Returns rate_limits in the rollout-log
+        shape, or None."""
+        try:
+            p = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, start_new_session=True)
+        except OSError:
+            return None
+        killer = threading.Timer(timeout, p.kill)
+        killer.start()
+        res = None
+        try:
+            for o in ({"id": 1, "method": "initialize",
+                       "params": {"clientInfo": {"name": "ccwatch", "version": "1"}}},
+                      {"method": "initialized"},
+                      {"id": 2, "method": "account/rateLimits/read", "params": None}):
+                p.stdin.write(json.dumps(o) + "\n")
+            p.stdin.flush()
+            for line in p.stdout:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("id") == 2:
+                    res = d.get("result")
+                    break
+        except (OSError, ValueError):
+            res = None
+        finally:
+            killer.cancel()
+            p.kill()
+            p.wait()
+        if not isinstance(res, dict):
+            return None
+        rl = (res.get("rateLimitsByLimitId") or {}).get("codex") or res.get("rateLimits")
+        if not isinstance(rl, dict):
+            return None
+        out = {"limit_id": rl.get("limitId"), "plan_type": rl.get("planType")}
+        now = time.time()
+        for key in ("primary", "secondary"):
+            w = rl.get(key)
+            if isinstance(w, dict):
+                # A window that has not started yet reads 0% with a reset of
+                # "now + window"; leave it out so no fake countdown shows.
+                mins, reset = w.get("windowDurationMins"), w.get("resetsAt")
+                if not w.get("usedPercent") and isinstance(mins, (int, float)) and \
+                        isinstance(reset, (int, float)) and reset >= now + mins * 60 - 120:
+                    continue
+                out[key] = {"used_percent": w.get("usedPercent"),
+                            "window_minutes": w.get("windowDurationMins"),
+                            "resets_at": w.get("resetsAt")}
+        return out
+
+    def _poll(self):
+        while True:
+            rl = self.fetch_live()
+            if rl:
+                with self._lock:
+                    self.live = (rl, datetime.now(timezone.utc))
+            time.sleep(LIVE_EVERY)
+
+    def reload(self):
+        super().reload()
+        if self.live_mode == "once":
+            rl = self.fetch_live()
+            if rl:
+                self.live = (rl, datetime.now(timezone.utc))
+        elif self.live_mode == "bg" and self._thread is None:
+            self._thread = threading.Thread(target=self._poll, daemon=True)
+            self._thread.start()
+        with self._lock:
+            live = self.live
+        if live and (self.rl_ts is None or live[1] > self.rl_ts):
+            self.rl, self.rl_ts = live
 
     def _add(self, line, cutoff, f=None):
         if b'"turn_context"' not in line and b'"token_count"' not in line:
@@ -328,8 +418,10 @@ def subscription(usage):
     return name.strip().replace("_", " ").title()
 
 
-def make_usage(source, data):
-    u = (CodexUsage if source == "codex" else Usage)(data)
+def make_usage(source, data, live=None):
+    # Live Codex polling only for the real logs, not a --data test folder.
+    live = live if data == default_data(source) else None
+    u = CodexUsage(data, live) if source == "codex" else Usage(data)
     SOURCE["name"], SOURCE["usage"] = source, u
     return u
 
@@ -508,7 +600,7 @@ class View:
         self.mode = mode
         names = SOURCES if mode == "both" else (mode,)
         self.panels = [{"source": n, "snap": None, "last_load": 0,
-                        "usage": make_usage(n, data if data and len(names) == 1 else default_data(n))}
+                        "usage": make_usage(n, data if data and len(names) == 1 else default_data(n), "bg")}
                        for n in names]
         self.use(self.panels[0])
 
@@ -1015,7 +1107,7 @@ class View:
 
 def once_line(source, args, data=None):
     """The --once summary for one tool."""
-    u = make_usage(source, data or default_data(source))
+    u = make_usage(source, data or default_data(source), "once")
     u.reload()
     prefix = f"Plan: {subscription(u)}  "
     now = datetime.now(timezone.utc)
