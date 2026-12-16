@@ -830,23 +830,26 @@ class View:
             self.put(y, x, "○◔◑◕●"[round(frac * 4)], attr | self.BOLD)
             return
         # Each Braille cell holds two columns of four dots.
+        # Distances are measured to dot centres, so the band is a whole number
+        # of dots thick everywhere and the track is a one-dot line in its middle.
         bits = ((1, 8), (2, 16), (4, 32), (64, 128))
         outer = size * 2
-        center = outer - 0.5
-        inner = outer * 0.64
+        band = max(2, round(outer * 0.36))
+        track = outer - 0.5 - (band - 1) // 2
         for row in range(size):
             for col in range(2 * size):
                 mask = 0
                 active = False
                 for dy, pair in enumerate(bits):
                     for dx, bit in enumerate(pair):
-                        u, v = 2 * col + dx - center, 4 * row + dy - center
+                        u = 2 * col + dx + 0.5 - outer
+                        v = 4 * row + dy + 0.5 - outer
                         radius = math.hypot(u, v)
                         angle = (math.atan2(u, -v) / math.tau) % 1
-                        if inner <= radius <= outer and angle < frac:
+                        if outer - band <= radius <= outer and angle < frac:
                             mask |= bit
                             active = True
-                        elif outer * 0.77 <= radius <= outer * 0.94:
+                        elif abs(radius - track) <= 0.55:
                             mask |= bit
                 if mask:
                     self.put(y + row, x + col, chr(0x2800 + mask),
