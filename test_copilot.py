@@ -77,9 +77,9 @@ class CopilotTests(unittest.TestCase):
         for remaining, colour in [(99.8, view.OK), (50, view.WARN), (20, view.BAD), (0, view.BAD)]:
             usage.quota = (remaining, "premium")
             for h, w, view.focus in [(1, 32, False), (3, 32, False), (20, 80, True), (12, 50, False)]:
-                with patch.object(view, "put") as put, patch.object(view, "bar") as bar:
+                with patch.object(view, "put") as put, patch.object(view, "circle") as circle:
                     view.draw_copilot(h, w, now)
                     if h > 1:
-                        self.assertEqual(bar.call_args.args[3:], (remaining / 100, colour))
+                        self.assertEqual(circle.call_args.args[2:], (remaining / 100, colour))
                     self.assertIn((f"{remaining:.1f}%", colour | view.BOLD),
                                   [call.args[2:] for call in put.call_args_list])
