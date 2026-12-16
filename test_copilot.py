@@ -60,6 +60,26 @@ class CopilotTests(unittest.TestCase):
         payload = {"result": {"quotaSnapshots": {"premium_interactions": {"remainingPercentage": 63}}}}
         with patch.object(watch.subprocess, "run") as run:
             run.return_value.stdout = b"Content-Length: 99\r\n\r\n" + json.dumps(payload).encode()
-            self.assertEqual(watch.copilot_quota(), "63.0% monthly premium left")
+            self.assertEqual(watch.copilot_quota(), (63, "premium"))
             run.return_value.stdout = b""
             self.assertIsNone(watch.copilot_quota())
+
+    def test_quota_theme(self):
+        view = watch.View.__new__(watch.View)
+        usage = watch.CopilotUsage(self.root)
+        usage.sessions = {"test": watch.CopilotSession()}
+        usage.started = None
+        view.cur = {"usage": usage}
+        view.panel_mode = True
+        view.OK, view.WARN, view.BAD = 1, 2, 4
+        view.BOLD, view.DIM, view.ACCENT, view.CLOCK = 8, 16, 32, 64
+        now = watch.datetime.now(watch.timezone.utc)
+        for remaining, colour in [(99.8, view.OK), (50, view.WARN), (20, view.BAD), (0, view.BAD)]:
+            usage.quota = (remaining, "premium")
+            for h, w, view.focus in [(1, 32, False), (3, 32, False), (20, 80, True), (12, 50, False)]:
+                with patch.object(view, "put") as put, patch.object(view, "bar") as bar:
+                    view.draw_copilot(h, w, now)
+                    if h > 1:
+                        self.assertEqual(bar.call_args.args[3:], (remaining / 100, colour))
+                    self.assertIn((f"{remaining:.1f}%", colour | view.BOLD),
+                                  [call.args[2:] for call in put.call_args_list])

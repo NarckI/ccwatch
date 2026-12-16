@@ -252,7 +252,7 @@ def copilot_quota():
                 continue
             pct = q.get("remainingPercentage")
             if isinstance(pct, (float, int)) and 0 <= pct <= 100:
-                return f"{pct:.1f}% monthly {label} left"
+                return pct, label
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError, AttributeError):
         pass
     return None
@@ -377,9 +377,6 @@ class CopilotUsage:
         if all(s.complete for s in sessions):
             credits = f"~{sum(s.nano for s in sessions) / 1e9:,.4f} AI credits used"
         details = [f"{tokens:,} tokens  {calls} {'call' if calls == 1 else 'calls'}", credits]
-        quota = self.quota
-        if quota:
-            details.append(quota)
         return label, clock, details
 
 
@@ -908,17 +905,53 @@ class View:
         label, clock, details = self.usage.lines(now, self.focus)
         footer = h >= 6 and not self.panel_mode
         height = h - int(footer)
+        quota = self.usage.quota
+        if self.focus and quota:
+            details = []
+        bar_h = 2 if self.focus and height >= 5 else 1
+        quota_h = min(height - 1, 1 + bar_h) if quota else 0
+        details = details[:max(0, height - quota_h - 1)]
+        if height == 1 and quota:
+            remaining, _ = quota
+            pct = f"{remaining:.1f}%"
+            title = next((t for t in (f"COPILOT {clock}  ", "COPILOT ", "")
+                          if len(t) + len(pct) + 5 < w), "")
+            self.put(0, 0, title, self.ACCENT)
+            self.put(0, len(title), pct, self.level(100 - remaining) | self.BOLD)
+            self.put(0, len(title) + len(pct), " left", self.DIM)
+            if not self.panel_mode:
+                self.scr.refresh()
+            return
         if height < 5:
-            lines = [f"COPILOT  {clock} elapsed"] + details
-            for y, line in enumerate(lines[:height]):
-                self.put(y, max(0, (w - len(line)) // 2), line, self.ACCENT if not y else self.BOLD)
+            title = f"COPILOT  {clock} elapsed"
+            self.put(0, max(0, (w - len(title)) // 2), title, self.ACCENT)
+            row, cw = 1, min(60, w - 2)
         else:
-            ch, cw, font = self.pick_font(clock, height - len(details) - 1, w - 2)
-            y = (height - ch - len(details) - 1) // 2
+            rest = 1 + len(details) + quota_h
+            ch, cw, font = self.pick_font(clock, height - rest, w - 2)
+            y = (height - ch - rest) // 2
             self.put(y, max(0, (w - len(label)) // 2), label, self.ACCENT)
             self.big(y + 1, max(0, (w - cw) // 2), clock, font, self.CLOCK)
-            for row, line in enumerate(details, y + ch + 1):
-                self.put(row, max(0, (w - len(line)) // 2), line, self.BOLD)
+            row = y + ch + 1
+        if quota and quota_h:
+            remaining, kind = quota
+            colour = self.level(100 - remaining)
+            if quota_h > 1:
+                bw = min(w - 2, cw if self.focus and cw >= 12 else 60)
+                if bw >= 6:
+                    self.bar(row, (w - bw) // 2, bw, remaining / 100, colour,
+                             thick=True, height=quota_h - 1)
+                row += quota_h - 1
+            pct = f"{remaining:.1f}%"
+            captions = (f"monthly {kind} left", "monthly left", "left")
+            caption = next((t for t in captions if len(pct) + len(t) + 3 < w), "")
+            x = max(0, (w - len(pct) - (3 + len(caption) if caption else 0)) // 2)
+            self.put(row, x, pct, colour | self.BOLD)
+            self.put(row, x + len(pct) + 3, caption, self.DIM)
+            row += 1
+        for line in details:
+            self.put(row, max(0, (w - len(line)) // 2), line, self.BOLD)
+            row += 1
         if footer:
             self.put(h - 1, 1, "q quit  r reload  c colours  f focus  s source", self.DIM)
         if not self.panel_mode:
@@ -1338,6 +1371,9 @@ def once_line(source, args, data=None):
         if not u.sessions:
             return None
         label, clock, details = u.lines(datetime.now(timezone.utc))
+        if u.quota:
+            pct, kind = u.quota
+            details.append(f"{pct:.1f}% monthly {kind} left")
         return "  ".join([label.removeprefix("COPILOT  ").lower(), clock, *details])
     prefix = f"Plan: {subscription(u)}  "
     now = datetime.now(timezone.utc)
