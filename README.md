@@ -18,7 +18,9 @@ ccwatch --both          # Claude Code and Codex at the same time
 Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (big clock without seconds, plus a token line), `s` switch between Claude Code, Codex and both.
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
-With both, the two sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
+Only tools with an active local usage window or an ongoing official five-hour countdown appear. If none are active, ccwatch exits silently. This also applies to `--once`.
+
+With both active, the two sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
 Each launch defaults to both tools. The last theme is saved in `~/.config/ccwatch/config.json`.
 
 Python 3.9+, standard library only. `./install.sh` links it to `~/.local/bin/ccwatch`.

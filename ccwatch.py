@@ -255,6 +255,7 @@ class CodexUsage(Usage):
         self.live = None         # (rl, ts) from the last successful poll
         self._lock = threading.Lock()
         self._thread = None
+        self.first_poll = threading.Event()
 
     def fetch_live(self, timeout=15):
         """Ask `codex app-server` (stdio JSON-RPC) for account/rateLimits/read,
@@ -317,6 +318,7 @@ class CodexUsage(Usage):
             if rl:
                 with self._lock:
                     self.live = (rl, datetime.now(timezone.utc))
+            self.first_poll.set()
             time.sleep(LIVE_EVERY)
 
     def reload(self):
@@ -552,13 +554,17 @@ def official_note():
 # ---------------------------------------------------------------- view
 
 class View:
-    def __init__(self, scr, args):
-        self.scr = self.main = scr
+    def __init__(self, args):
+        self.cache = {}
         self.args = args
         self.tz = args.tzinfo
         self.h24 = args.h24
         self.panel_mode = False           # drawing one half of the "both" view
         self.set_mode(args.source, args.data)
+        self.focus = args.focus
+
+    def setup_screen(self, scr):
+        self.scr = self.main = scr
         curses.curs_set(0)
         scr.nodelay(True)
         scr.timeout(250)
@@ -573,8 +579,7 @@ class View:
         self.DIM = curses.A_DIM
         self.BOLD = curses.A_BOLD
         self.notice = ("", 0)
-        self.focus = args.focus
-        self.set_theme(args.theme)
+        self.set_theme(self.args.theme)
 
     def set_theme(self, name):
         if name not in THEMES:
@@ -599,9 +604,14 @@ class View:
         """mode: claude, codex or both. --data only applies to a single source."""
         self.mode = mode
         names = SOURCES if mode == "both" else (mode,)
-        self.panels = [{"source": n, "snap": None, "last_load": 0,
-                        "usage": make_usage(n, data if data and len(names) == 1 else default_data(n), "bg")}
-                       for n in names]
+        self.panels = []
+        for n in names:
+            root = data if data and len(names) == 1 else default_data(n)
+            key = (n, root)
+            if key not in self.cache:
+                self.cache[key] = {"source": n, "snap": None, "last_load": 0,
+                                   "usage": make_usage(n, root, "bg")}
+            self.panels.append(self.cache[key])
         self.use(self.panels[0])
 
     def use(self, panel):
@@ -621,8 +631,11 @@ class View:
             self.refresh_data(force)
 
     def next_source(self):
-        self.set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)])
-        self.refresh_all(force=True)
+        for _ in MODES:
+            self.set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)])
+            self.refresh_all(force=True)
+            if self.visible():
+                break
         self.notice = (f"watching {self.mode}", time.time() + 2)
         self.scr.clear()
 
@@ -1078,14 +1091,35 @@ class View:
                 ("messages", a["msgs"], ml, f"{a['msgs']} / {ml}")]
         return rows + off_rows
 
+    def visible(self):
+        now = datetime.now(timezone.utc)
+        return [p for p in self.panels if p["snap"]["active"]
+                and p["snap"]["active"]["end"] > now]
+
     def run(self):
         self.refresh_all(force=True)
+        if not self.visible():
+            # A remote window may be missing from the local logs.
+            for panel in self.panels:
+                usage = panel["usage"]
+                if isinstance(usage, CodexUsage) and usage.live_mode == "bg":
+                    usage.first_poll.wait(16)
+                    self.use(panel)
+                    self.refresh_data(force=True)
+        if self.visible():
+            curses.wrapper(self.display)
+
+    def display(self, scr):
+        self.setup_screen(scr)
         while True:
             self.refresh_all()
-            if len(self.panels) > 1:
+            visible = self.visible()
+            if not visible:
+                return
+            if len(visible) > 1:
                 self.draw_both()
             else:
-                self.use(self.panels[0])
+                self.use(visible[0])
                 self.draw()
             k = self.scr.getch()
             if k in (ord("q"), ord("Q"), 27):
@@ -1116,7 +1150,7 @@ def once_line(source, args, data=None):
     blocks, off = apply_official(blocks, u.entries, now)
     a = blocks[-1] if blocks and blocks[-1]["end"] > now else None
     if not a:
-        return prefix + "no active session"
+        return None
     left = int((a["end"] - now).total_seconds())
     if off and "5h" in off:
         note = official_note()
@@ -1171,12 +1205,14 @@ def main():
         names = SOURCES if args.source == "both" else (args.source,)
         for n in names:
             line = once_line(n, args, args.data if len(names) == 1 else None)
+            if line is None:
+                continue
             print(f"{n:<7}{line}" if len(names) > 1 else line)
         return
 
     os.environ.setdefault("ESCDELAY", "25")
     try:
-        curses.wrapper(lambda scr: View(scr, args).run())
+        View(args).run()
     except KeyboardInterrupt:
         pass
 
