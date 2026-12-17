@@ -6,11 +6,12 @@ import ccwatch as watch
 
 
 class FocusTests(unittest.TestCase):
-    def render(self, h, w, official, focus=True):
+    def render(self, h, w, official, focus=True, layout="auto", gauge="circle"):
         view = watch.View.__new__(watch.View)
         view.scr = Mock()
         view.scr.getmaxyx.return_value = (h, w)
         view.focus = focus
+        view.layout, view.gauge_style = layout, gauge
         view.panel_mode = False
         view.notice = ("", 0)
         view.OK, view.WARN, view.BAD = 1, 2, 4
@@ -29,6 +30,33 @@ class FocusTests(unittest.TestCase):
                 patch.object(watch, "official_note", return_value=""):
             view.draw()
         return "\n".join("".join(row) for row in grid)
+
+    def test_portrait_limits(self):
+        for h, w in [(12, 18), (24, 40), (40, 32)]:
+            screen = self.render(h, w, {"5h": (25, None), "7d": (50, None)},
+                                 layout="portrait", gauge="bar")
+            self.assertLess(screen.index("5h"), screen.index("50.0%"))
+            self.assertEqual(sum("░" in row for row in screen.splitlines()), 2)
+
+    def test_display_keys_and_panels(self):
+        view = watch.View.__new__(watch.View)
+        view.main = view.scr = Mock()
+        view.main.getmaxyx.return_value = (24, 100)
+        view.DIM = view.BOLD = view.ACCENT = 0
+        view.use, view.draw, view.put = Mock(), Mock(), Mock()
+        with patch.object(watch, "load_config", return_value={"theme": "amber"}), \
+                patch.object(watch, "save_config") as save:
+            view.switch_display(ord("b"))
+            view.switch_display(ord("p"))
+            save.assert_called_with({"theme": "amber", "layout": "portrait", "gauge": "bar"})
+            view.draw_panels([{}, {}])
+            self.assertEqual(view.main.derwin.call_args.args, (11, 100, 12, 0))
+            view.switch_display(ord("p"))
+            view.draw_panels([{}, {}])
+            self.assertEqual(view.main.derwin.call_args.args, (23, 50, 0, 50))
+            view.switch_display(ord("p"))
+            view.switch_display(ord("b"))
+            self.assertEqual((view.layout, view.gauge_style), ("auto", "circle"))
 
     def test_limits_in_order_after_resize(self):
         for h, w in [(1, 20), (2, 14), (5, 18), (9, 32), (12, 44), (24, 80), (40, 32)]:

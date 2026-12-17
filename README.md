@@ -16,6 +16,9 @@ ccwatch --copilot       # watch GitHub Copilot CLI only
 ccwatch --both          # Claude Code and Codex at the same time
 ```
 
+Press `b` to switch usage and quota gauges between circles and bars. The session timeline keeps its moving marker.
+Press `p` to cycle through automatic layout, portrait and landscape. Portrait stacks tool panels and, when space permits, the two focus limits. Landscape puts panels side by side. Both settings are saved with the theme.
+
 Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (AI tool and detected plan above the timer, with 5h and 7d gauges when both are available and a weekly countdown when the reset time is known), `s` cycle through active tools and groups, `-` / `+` shrink or grow the terminal window to the next preset (`1` small, `2` medium, `3` large; sized for the number of tools shown; works in GNOME Terminal, xterm and Konsole, not when the window is maximized or tiled).
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
@@ -23,7 +26,7 @@ Copilot appears only while the CLI session registry and a live process lock indi
 
 Only tools with an open Copilot CLI session, an active local usage window or an ongoing official five-hour countdown appear. If none are active, ccwatch exits silently. This also applies to `--once`.
 
-With multiple active tools, panels sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
+In automatic layout with multiple active tools, panels sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
 Each launch defaults to all three tools. The last theme is saved in `~/.config/ccwatch/config.json`.
 
 Python 3.9+, standard library only. `./install.sh` links it to `~/.local/bin/ccwatch`.

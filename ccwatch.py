@@ -726,6 +726,10 @@ def official_note():
 # ---------------------------------------------------------------- view
 
 class View:
+    gauge_style = "circle"
+    layout = "auto"
+    layouts = ("auto", "portrait", "landscape")
+
     def __init__(self, args):
         self.cache = {}
         self.args = args
@@ -734,6 +738,22 @@ class View:
         self.panel_mode = False           # drawing one half of the "both" view
         self.set_mode(args.source, args.data)
         self.focus = args.focus
+        cfg = load_config()
+        if cfg.get("layout") in self.layouts:
+            self.layout = cfg["layout"]
+        if cfg.get("gauge") == "bar":
+            self.gauge_style = "bar"
+
+    def switch_display(self, key):
+        if key in (ord("b"), ord("B")):
+            self.gauge_style = "bar" if self.gauge_style == "circle" else "circle"
+        else:
+            self.layout = self.layouts[(self.layouts.index(self.layout) + 1) % len(self.layouts)]
+        cfg = load_config()
+        cfg.update(gauge=self.gauge_style, layout=self.layout)
+        save_config(cfg)
+        self.notice = (f"{self.gauge_style} · {self.layout}", time.time() + 2)
+        self.scr.clear()
 
     def setup_screen(self, scr):
         self.scr = self.main = scr
@@ -814,6 +834,8 @@ class View:
     def window_sizes(self):
         """Terminal sizes (cols, rows) for the small/medium/large presets."""
         n = max(1, len(self.visible()))
+        if self.layout == "portrait":
+            return [(cols, n * rows + n - 1) for cols, rows in WINDOW_SIZES]
         return [(n * cols + n - 1, rows) for cols, rows in WINDOW_SIZES]
 
     def resize_window(self, step=0, preset=None):
@@ -869,6 +891,21 @@ class View:
         self.put(y, x + filled, "─" * (width - filled), self.DIM)
         self.put(y, x + min(width - 1, int(frac * width)), "┃", self.CLOCK | self.BOLD)
 
+    def gauge(self, y, x, frac, attr, size=1):
+        if self.gauge_style == "circle":
+            self.circle(y, x, frac, attr, size=size)
+            return
+        width = 2 * size if size > 1 else 1
+        self.usage_bar(y + size // 2, x, width, frac, attr)
+
+    def usage_bar(self, y, x, width, frac, attr):
+        filled, part = divmod(round(max(0, min(1, frac)) * width * 8), 8)
+        for i in range(width):
+            block = "█" if i < filled else "░"
+            if i == filled and part:
+                block = " ▏▎▍▌▋▊▉"[part]
+            self.put(y, x + i, block, self.DIM if block == "░" else attr)
+
     def circle(self, y, x, frac, attr, size=1):
         """Draw clockwise from noon in a ring sized in terminal rows."""
         frac = max(0.0, min(1.0, frac))
@@ -902,7 +939,21 @@ class View:
                              attr | self.BOLD if active else self.DIM)
 
     def compact_gauge(self, h, w, pct, colour, label, clock, top=0):
-        """Reserve the circle first, then fit the percentage and context."""
+        """Reserve the gauge first, then fit the percentage and context."""
+        if self.gauge_style == "bar" and h >= 2 and w >= 6:
+            lines = [(f"{pct:.1f}%", colour | self.BOLD), (None, colour)]
+            if h >= 3 and len(label) <= w:
+                lines.insert(0, (label, self.ACCENT))
+            if h > len(lines) and len(clock) <= w:
+                lines.append((clock, self.CLOCK | self.BOLD))
+            for i, (line, attr) in enumerate(lines):
+                y = top + (h - len(lines)) // 2 + i
+                if line is None:
+                    size = min(16, w // 2)
+                    self.usage_bar(y, w // 2 - size, 2 * size, pct / 100, attr)
+                else:
+                    self.put(y, (w - len(line)) // 2, line, attr)
+            return
         size = min(h, w // 2, 11)
         if size < 2:
             size = 1
@@ -924,7 +975,7 @@ class View:
         if inline:
             width += len(label) + 1
         x = (w - diameter - (width + 1 if width else 0)) // 2
-        self.circle(top + (h - size) // 2, x, pct / 100, colour, size=size)
+        self.gauge(top + (h - size) // 2, x, pct / 100, colour, size=size)
         if inside and value:
             self.put(top + h // 2, (w - len(value)) // 2, value, colour | self.BOLD)
         for i, (t, attr) in enumerate(lines):
@@ -934,12 +985,25 @@ class View:
 
     def focus_limits(self, y, w, size, limits, weekly):
         """Center the two official gauges, each with its own value and label."""
-        spacing = min(w // 2, max(10, size * 2 + 4))
+        stacked = self.layout == "portrait" and size >= 4
+        if stacked:
+            size = (size - 2) // 2
+        spacing = w if stacked else min(w // 2, max(10, size * 2 + 4))
+        stride = size + 2
+        if self.gauge_style == "bar":
+            y += (size - 1) // 2
+            size = 1
         for i, name in enumerate(("5h", "7d")):
             pct = limits[name]
             colour = self.level(pct)
-            center = (w - spacing) // 2 + i * spacing
-            self.circle(y, center - (size if size > 1 else 0), pct / 100, colour, size=size)
+            center = w // 2 if stacked else (w - spacing) // 2 + i * spacing
+            if stacked and i:
+                y += stride
+            if self.gauge_style == "bar":
+                half = min(16, (spacing - 1) // 2)
+                self.usage_bar(y, center - half, 2 * half, pct / 100, colour)
+            else:
+                self.circle(y, center - (size if size > 1 else 0), pct / 100, colour, size=size)
             value = f"{pct:.1f}%"
             label = f"{name} limit" if spacing >= 9 else name
             if name == "7d" and weekly:
@@ -965,7 +1029,7 @@ class View:
             for i, name in enumerate(("5h", "7d")):
                 pct = limits[name]
                 x = i * (w // 2)
-                self.circle(0, x, pct / 100, self.level(pct))
+                self.gauge(0, x, pct / 100, self.level(pct))
                 self.put(0, x + 1, name, self.DIM)
                 if h == 2:
                     self.put(1, x, f"{pct:.1f}%", self.level(pct) | self.BOLD)
@@ -974,7 +1038,11 @@ class View:
             return
         heading = int(h >= 4)
         clock_rows = int(h >= 5) + int(h >= 7)
-        size = min(9, (w - 2) // 4, h - heading - clock_rows - 2)
+        available = h - heading - clock_rows - 2
+        if self.layout == "portrait" and available >= 4:
+            size = min(20, 2 * (w // 2) + 2, available)
+        else:
+            size = min(9, (w - 2) // 4, available)
         y = (h - heading - clock_rows - size - 2) // 2
         if heading:
             self.focus_heading(y, w)
@@ -1093,7 +1161,7 @@ class View:
             width = offset + len(pct) + (3 + len(caption) if caption else 0)
             x = max(0, (w - width) // 2)
             if offset:
-                self.circle(row, x, remaining / 100, colour, size=quota_h)
+                self.gauge(row, x, remaining / 100, colour, size=quota_h)
             mid = row + quota_h // 2
             self.put(mid, x + offset, pct, colour | self.BOLD)
             self.put(mid, x + offset + len(pct) + 3, caption, self.DIM)
@@ -1102,7 +1170,7 @@ class View:
             self.put(row, max(0, (w - len(line)) // 2), line, self.BOLD)
             row += 1
         if footer:
-            self.put(h - 1, 1, "q quit  r reload  c colours  f focus  s source", self.DIM)
+            self.put(h - 1, 1, "q quit  r reload  c colours  f focus  s source  b gauge  p layout", self.DIM)
         if not self.panel_mode:
             self.scr.refresh()
 
@@ -1159,7 +1227,11 @@ class View:
         paired = self.focus and len(limits) == 2 and w >= 14
         if paired:
             focus_size = min(9, (w - 4) // 4, max(3, h // 3))
-            sections = [("limits", focus_size + 2, 5)]
+            compact_size = 3
+            if self.layout == "portrait":
+                focus_size = 2 * min(9, max(2, (h - 14) // 2)) + 2
+                compact_size = 6
+            sections = [("limits", focus_size + 2, compact_size + 2)]
         elif self.focus:
             focus_size = min(9, max(3, h // 3))
             sections = [("tokens", focus_size, focus_size)] if a else []
@@ -1253,7 +1325,7 @@ class View:
         lab = 10
         step = 1 if compact else 2
         if "limits" in names:
-            self.focus_limits(y, w, 3 if compact else focus_size, limits, weekly)
+            self.focus_limits(y, w, compact_size if compact else focus_size, limits, weekly)
         if "tokens" in names:
             tl = s["limits"][0]
             pct = 100 * a["tokens"] / tl if tl else 0
@@ -1273,7 +1345,7 @@ class View:
                     break
             line_w = len(pct_s) + (3 + len(detail) if detail else 0)
             tx = max(0, (w - line_w - offset) // 2)
-            self.circle(y, tx, pct / 100, self.level(pct), size=focus_size)
+            self.gauge(y, tx, pct / 100, self.level(pct), size=focus_size)
             self.put(y + focus_size // 2, tx + offset, pct_s, self.level(pct) | self.BOLD)
             if detail:
                 self.put(y + focus_size // 2, tx + offset + len(pct_s) + 3, detail, self.DIM)
@@ -1287,7 +1359,7 @@ class View:
                 pct = 100 * used / limit if limit else 0
                 mid = y + size // 2
                 self.put(mid, x0, name, self.BOLD)
-                self.circle(y, x0 + lab, pct / 100, self.level(pct), size=size)
+                self.gauge(y, x0 + lab, pct / 100, self.level(pct), size=size)
                 self.put(mid, x0 + lab + offset, f"{pct:5.1f}%", self.level(pct) | self.BOLD)
                 if show_detail:
                     self.put(mid, x0 + W - len(detail), detail, self.DIM)
@@ -1338,9 +1410,9 @@ class View:
                 self.put(y, x0 + lab, "-", self.DIM)
 
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  +/- size"
+            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  b gauge  p layout  +/- size"
             if len(keys) > W:
-                keys = "q r t c f s +-"
+                keys = "q r t c f s b p +-"
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -1362,6 +1434,10 @@ class View:
         footer = int(h >= 6)
         ph = h - footer
         horizontal = w >= 33 * count - 1 and w >= 1.6 * count * ph
+        if self.layout != "auto":
+            horizontal = self.layout == "landscape" and w >= count
+        if ph < count and w >= count:
+            horizontal = True
         span = w if horizontal else ph
         gap = int(span >= 3 * count - 1)
         usable = span - gap * (count - 1)
@@ -1392,10 +1468,10 @@ class View:
         finally:
             self.scr, self.panel_mode = main, False
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  +/- size"
+            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  b gauge  p layout  +/- size"
             x0 = 2 if w > 40 else 0
             if len(keys) > w - x0 - 1:
-                keys = "q r t c f s +-"
+                keys = "q r t c f s b p +-"
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -1461,6 +1537,8 @@ class View:
             elif k in (ord("f"), ord("F")):
                 self.focus = not self.focus
                 self.scr.clear()            # full repaint on layout change
+            elif k in (ord("b"), ord("B"), ord("p"), ord("P")):
+                self.switch_display(k)
             elif k in (ord("c"), ord("C")):
                 self.next_theme()
             elif k in (ord("s"), ord("S")):
