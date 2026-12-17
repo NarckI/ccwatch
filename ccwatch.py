@@ -832,10 +832,14 @@ class View:
         self.scr.clear()
 
     def window_sizes(self):
-        """Terminal sizes (cols, rows) for the small/medium/large presets."""
+        """Terminal sizes in ascending order, starting at key 0 in portrait."""
         n = max(1, len(self.visible()))
         if self.layout == "portrait":
-            return [(cols, n * rows + n - 1) for cols, rows in WINDOW_SIZES]
+            # Keep the two smallest windows fixed even as tools come and go.
+            slots = max(2, n)
+            return [(33, 15), (33, 28)] + [
+                (cols, slots * (rows + 1) - 1) for cols, rows in WINDOW_SIZES[1:]
+            ]
         return [(n * cols + n - 1, rows) for cols, rows in WINDOW_SIZES]
 
     def resize_window(self, step=0, preset=None):
@@ -858,7 +862,8 @@ class View:
             os.write(sys.stdout.fileno(), f"\x1b[8;{rows};{cols}t".encode())
         except OSError:
             pass
-        name = ("small", "medium", "large")[preset]
+        names = ("mini", "small", "medium", "large")
+        name = names[preset if self.layout == "portrait" else preset + 1]
         self.notice = (f"size: {name} {cols}x{rows}", time.time() + 2)
 
     # ---- helpers
@@ -1547,8 +1552,10 @@ class View:
                 self.resize_window(1)
             elif k in (ord("-"), ord("_")):
                 self.resize_window(-1)
-            elif k in (ord("1"), ord("2"), ord("3")):
-                self.resize_window(preset=k - ord("1"))
+            elif ord("0") <= k <= ord("3"):
+                first = ord("0") if self.layout == "portrait" else ord("1")
+                if k >= first:
+                    self.resize_window(preset=k - first)
 
 
 def once_line(source, args, data=None):

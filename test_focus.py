@@ -31,6 +31,25 @@ class FocusTests(unittest.TestCase):
             view.draw()
         return "\n".join("".join(row) for row in grid)
 
+    def test_portrait_presets(self):
+        view = watch.View.__new__(watch.View)
+        view.layout = "portrait"
+        view.main = Mock()
+        for count in (1, 2, 3):
+            view.visible = Mock(return_value=[{}] * count)
+            sizes = view.window_sizes()
+            self.assertEqual(sizes[:2], [(33, 15), (33, 28)])
+            self.assertEqual(sizes, sorted(sizes, key=lambda size: size[1]))
+        with patch.object(watch.os, "write") as write, patch.object(watch.sys, "stdout") as out:
+            view.main.getmaxyx.return_value = (28, 33)
+            view.resize_window(-1)
+            write.assert_called_once_with(out.fileno(), b"\x1b[8;15;33t")
+            view.main.getmaxyx.return_value = (15, 33)
+            view.resize_window(1)
+            write.assert_called_with(out.fileno(), b"\x1b[8;28;33t")
+        view.layout = "landscape"
+        self.assertEqual(view.window_sizes()[0], (101, 9))
+
     def test_portrait_limits(self):
         for h, w in [(12, 18), (24, 40), (40, 32)]:
             screen = self.render(h, w, {"5h": (25, None), "7d": (50, None)},
