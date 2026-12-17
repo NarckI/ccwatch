@@ -4,6 +4,14 @@ A quiet terminal monitor for Claude Code, Codex and GitHub Copilot CLI usage. It
 Claude Code logs (`~/.claude/projects`) or Codex session logs (`~/.codex/sessions`), groups usage into 5-hour windows and shows the time
 left until the window resets as a big digital clock. No emojis or icons.
 
+## Screenshots
+
+![Claude focus view with a reset countdown and five-hour and weekly usage gauges](screenshots/focus.png)
+
+The usage figures and plan are sample data.
+
+## Usage
+
 ```
 ccwatch                 # watch all three tools
 ccwatch --claude --plan max5     # compare against fixed plan limits (pro, max5, max20)
