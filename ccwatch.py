@@ -685,6 +685,20 @@ def read_official(now):
     return out or None
 
 
+def weekly_left(official, now):
+    reset = official.get("7d", (None, None))[1]
+    if not isinstance(reset, (int, float)) or not math.isfinite(reset):
+        return ""
+    minutes = math.ceil((reset - now.timestamp()) / 60)
+    if minutes <= 0:
+        return ""
+    hours, mins = divmod(minutes, 60)
+    days, hrs = divmod(hours, 24)
+    if days:
+        return f"{days}d{hrs:02d}h"
+    return f"{hours}h{mins:02d}m" if hours else f"{mins}m"
+
+
 def official_age():
     """Seconds since the statusline capture was written, or None."""
     if SOURCE["name"] == "codex":
@@ -918,7 +932,7 @@ class View:
         if inline:
             self.put(top, x + diameter + len(value) + 2, label, self.ACCENT)
 
-    def focus_limits(self, y, w, size, limits):
+    def focus_limits(self, y, w, size, limits, weekly):
         """Center the two official gauges, each with its own value and label."""
         spacing = min(w // 2, max(10, size * 2 + 4))
         for i, name in enumerate(("5h", "7d")):
@@ -928,6 +942,10 @@ class View:
             self.circle(y, center - (size if size > 1 else 0), pct / 100, colour, size=size)
             value = f"{pct:.1f}%"
             label = f"{name} limit" if spacing >= 9 else name
+            if name == "7d" and weekly:
+                short = weekly[:-3] if len(weekly) > 3 else weekly
+                label = next(t for t in (f"7d in {weekly}", f"7d ↓{weekly}", f"7d ↓{short}", name)
+                             if len(t) <= spacing)
             self.put(y + size, center - len(value) // 2, value, colour | self.BOLD)
             self.put(y + size + 1, center - len(label) // 2, label, self.DIM)
 
@@ -942,7 +960,7 @@ class View:
         if label:
             self.put(y, (w - len(label)) // 2, label, self.ACCENT | self.BOLD)
 
-    def compact_limits(self, h, w, limits, text, colour):
+    def compact_limits(self, h, w, limits, text, colour, weekly):
         if h < 3:
             for i, name in enumerate(("5h", "7d")):
                 pct = limits[name]
@@ -965,7 +983,7 @@ class View:
             self.put(y, (w - len(text)) // 2, text, colour | self.BOLD)
         if clock_rows == 2:
             self.put(y + 1, (w - 11) // 2, "UNTIL RESET", self.DIM)
-        self.focus_limits(y + clock_rows, w, size, limits)
+        self.focus_limits(y + clock_rows, w, size, limits, weekly)
 
     # ---- big clock
     @staticmethod
@@ -1117,7 +1135,9 @@ class View:
             caption = "NO ACTIVE SESSION"
             colour = self.DIM
 
-        rows = self.usage_rows(now) if a else []
+        official = (read_official(now) or {}) if a else {}
+        weekly = weekly_left(official, now)
+        rows = self.usage_rows(official) if a else []
         # Sections below the clock, least important last, with their heights
         # (spaced, compact).
         sections = [("header", 2, 2)]
@@ -1172,7 +1192,7 @@ class View:
 
         # A clock-only layout would hide progress during a resize.
         if paired and (h <= 9 or w < 32 or "limits" not in names):
-            self.compact_limits(h, w, limits, text, colour)
+            self.compact_limits(h, w, limits, text, colour, weekly)
             if not self.panel_mode:
                 scr.refresh()
             return
@@ -1233,7 +1253,7 @@ class View:
         lab = 10
         step = 1 if compact else 2
         if "limits" in names:
-            self.focus_limits(y, w, 3 if compact else focus_size, limits)
+            self.focus_limits(y, w, 3 if compact else focus_size, limits, weekly)
         if "tokens" in names:
             tl = s["limits"][0]
             pct = 100 * a["tokens"] / tl if tl else 0
@@ -1271,6 +1291,9 @@ class View:
                 self.put(mid, x0 + lab + offset, f"{pct:5.1f}%", self.level(pct) | self.BOLD)
                 if show_detail:
                     self.put(mid, x0 + W - len(detail), detail, self.DIM)
+                if name == "7d limit" and weekly:
+                    self.put(mid + 1, x0, "reset in", self.DIM)
+                    self.put(mid + 1, x0 + lab + offset, weekly, self.DIM)
                 y += size
             y += gap
 
@@ -1378,10 +1401,9 @@ class View:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
         main.refresh()
 
-    def usage_rows(self, now):
+    def usage_rows(self, official):
         a = self.snap["active"]
         tl, cl, ml = self.snap["limits"]
-        official = read_official(now) or {}
         detail = official_note() or "official"
         off_rows = [(f"{name} limit", pct, 100, detail) for name, (pct, _) in official.items()]
         if "5h" in official:
@@ -1472,15 +1494,17 @@ def once_line(source, args, data=None):
     if not a:
         return None
     left = int((a["end"] - now).total_seconds())
+    weekly = weekly_left(off or {}, now)
+    suffix = f"  7d reset in {weekly}" if weekly else ""
     if off and "5h" in off:
         note = official_note()
         return prefix + (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
                 + "  ".join(f"{n} limit {p:.0f}%" for n, (p, _) in off.items())
-                + (f"  ({note})" if note else ""))
+                + (f"  ({note})" if note else "") + suffix)
     return prefix + (f"reset in {left // 3600}:{left % 3600 // 60:02d}  "
             + (f"cost ${a['cost']:.2f}/${cl:.2f} ({100 * a['cost'] / cl:.0f}%)  " if source == "claude" else "")
             + f"tokens {a['tokens']:,}/{tl:,}  messages {a['msgs']}/{ml}"
-            + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()))
+            + "".join(f"  {n} limit {p:.0f}%" for n, (p, _) in (off or {}).items()) + suffix)
 
 
 def main():

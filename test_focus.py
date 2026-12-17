@@ -6,16 +6,16 @@ import ccwatch as watch
 
 
 class FocusTests(unittest.TestCase):
-    def render(self, h, w, official):
+    def render(self, h, w, official, focus=True):
         view = watch.View.__new__(watch.View)
         view.scr = Mock()
         view.scr.getmaxyx.return_value = (h, w)
-        view.focus = True
+        view.focus = focus
         view.panel_mode = False
         view.notice = ("", 0)
         view.OK, view.WARN, view.BAD = 1, 2, 4
         view.BOLD, view.DIM, view.ACCENT, view.CLOCK = 8, 16, 32, 64
-        active = dict(end=datetime.now(timezone.utc) + watch.SESSION, tokens=50, msgs=1)
+        active = dict(end=datetime.now(timezone.utc) + watch.SESSION, tokens=50, msgs=1, models={}, cost=0)
         view.cur = dict(source="codex", plan="Plus",
                         snap=dict(active=active, limits=(100, 100, 100)))
         grid = [[" "] * w for _ in range(h)]
@@ -47,3 +47,12 @@ class FocusTests(unittest.TestCase):
             self.assertIn("CODEX · Plus", screen)
             self.assertIn(expected, screen)
             self.assertNotIn("7d", screen)
+
+    def test_weekly_countdown(self):
+        now = datetime.now(timezone.utc)
+        for seconds, expected in [(0, ""), (1, "1m"), (3601, "1h01m"), (180000, "2d02h")]:
+            data = {"7d": (80, now.timestamp() + seconds)}
+            self.assertEqual(watch.weekly_left(data, now), expected)
+        data["5h"] = (25, None)
+        for h, w in [(9, 33), (16, 37), (30, 49), (5, 14)]:
+            self.assertIn("7d ↓2d" if w == 14 else "2d02h", self.render(h, w, data))
