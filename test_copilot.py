@@ -75,6 +75,25 @@ class CopilotTests(unittest.TestCase):
             run.return_value.stdout = b""
             self.assertIsNone(watch.copilot_quota())
 
+    @patch.object(watch, "load_config", return_value={"copilot_plan": "Student", "antigravity_plan": "Plus"})
+    def test_plan_labels(self, config):
+        now = watch.datetime.now(watch.timezone.utc)
+        view = watch.View.__new__(watch.View)
+        view.panel_mode = True
+        view.ACCENT = view.CLOCK = view.BOLD = view.DIM = 1
+        for cls, name in [(watch.CopilotUsage, "Copilot Student"),
+                          (watch.AntigravityUsage, "Antigravity Plus")]:
+            usage = cls(self.root)
+            usage.started = now
+            view.cur = {"usage": usage}
+            for view.focus in (False, True):
+                with patch.object(view, "put") as put, patch.object(view, "big"):
+                    view.draw_copilot(12, 60, now)
+                    self.assertTrue(any(call.args[2].startswith(name) for call in put.call_args_list))
+        (self.root.parent / "open-sessions-state.json").write_text('{"test": {}}')
+        (self.session / f"inuse.{os.getpid()}.lock").touch()
+        self.assertIn("Plan: Student", self.summary())
+
     def test_quota_theme(self):
         view = watch.View.__new__(watch.View)
         usage = watch.CopilotUsage(self.root)

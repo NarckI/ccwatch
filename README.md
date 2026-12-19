@@ -40,6 +40,8 @@ Antigravity appears while an interactive or print-mode `agy` process is running 
 Only tools with an open Copilot CLI or Antigravity session, an active local usage window or an ongoing official five-hour countdown appear. If none are active, ccwatch exits silently. This also applies to `--once`.
 
 In automatic layout with multiple active tools, panels sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
+To show plan names in timer headings and `--once`, add `"copilot_plan": "Student"` and `"antigravity_plan": "Plus"` to `~/.config/ccwatch/config.json`. These optional labels are manual. Update them when you change plans and restart ccwatch. Quotas still come from each CLI.
+
 Each launch defaults to all three tools. The last theme is saved in `~/.config/ccwatch/config.json`.
 
 Python 3.9+, standard library only. `./install.sh` links it to `~/.local/bin/ccwatch`.

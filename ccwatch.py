@@ -336,6 +336,7 @@ def reset_clock(seconds, focus):
 
 class CopilotUsage:
     def __init__(self, root, live=None):
+        self.plan = plan_label("copilot")
         self.root = Path(root)
         self.sessions = {}
         self.live = live
@@ -439,6 +440,7 @@ class AntigravityUsage:
     weekly buckets on Pro/Ultra)."""
 
     def __init__(self, root, live=None, proc="/proc"):
+        self.plan = plan_label("antigravity")
         self.root = Path(root)
         self.live = live
         self.proc = Path(proc)
@@ -717,9 +719,16 @@ class CodexUsage(Usage):
         return {"rate_limits": out}
 
 
+def plan_label(source):
+    value = load_config().get(source + "_plan")
+    if isinstance(value, str) and value.isprintable() and len(value) <= 32:
+        return value.strip()
+    return ""
+
+
 def subscription(usage):
     if isinstance(usage, (CopilotUsage, AntigravityUsage)):
-        return "Unknown"
+        return usage.plan or "Unknown"
     if isinstance(usage, CodexUsage):
         name = (usage.rl or {}).get("plan_type")
     else:
@@ -1357,6 +1366,11 @@ class View:
         agy = isinstance(self.usage, AntigravityUsage)
         name = "Antigravity" if agy else "Copilot"
         label, clock, details = self.usage.lines(now, self.focus)
+        if self.usage.plan:
+            tool = name.upper()
+            name += " " + self.usage.plan
+            heading = label.replace(tool, name, 1)
+            label = heading if len(heading) <= w else name
         footer = h >= 6 and not self.panel_mode
         height = h - int(footer)
         quota = self.usage.quota
@@ -1370,7 +1384,7 @@ class View:
         if quota and (h <= 9 or w < 32):
             remaining, _ = quota
             self.compact_gauge(h, w, remaining, self.level(100 - remaining),
-                               f"{name} left", clock)
+                               name if self.usage.plan else f"{name} left", clock)
             if not self.panel_mode:
                 self.scr.refresh()
             return
@@ -1797,6 +1811,7 @@ def once_line(source, args, data=None):
     """The --once summary for one tool."""
     u = make_usage(source, data or default_data(source), "once")
     u.reload()
+    prefix = f"Plan: {subscription(u)}  "
     if source == "copilot":
         if not u.sessions:
             return None
@@ -1804,13 +1819,12 @@ def once_line(source, args, data=None):
         if u.quota:
             pct, kind = u.quota
             details.append(f"{pct:.1f}% monthly {kind} left")
-        return "  ".join([label.removeprefix("COPILOT  ").lower(), clock, *details])
+        return (prefix if u.plan else "") + "  ".join([label.removeprefix("COPILOT  ").lower(), clock, *details])
     if source == "antigravity":
         if not u.sessions:
             return None
         label, clock, details = u.lines(datetime.now(timezone.utc))
-        return "  ".join([label.removeprefix("ANTIGRAVITY").strip().lower() or "open", clock, *details])
-    prefix = f"Plan: {subscription(u)}  "
+        return (prefix if u.plan else "") + "  ".join([label.removeprefix("ANTIGRAVITY").strip().lower() or "open", clock, *details])
     now = datetime.now(timezone.utc)
     blocks = build_blocks(u.entries)
     tl, cl, ml = limits_for(args.plan, blocks, now)
