@@ -50,6 +50,34 @@ class FocusTests(unittest.TestCase):
         view.layout = "landscape"
         self.assertEqual(view.window_sizes()[0], (101, 9))
 
+    def test_auto_size_follows_tools(self):
+        view = watch.View.__new__(watch.View)
+        view.layout, view.auto_size = "auto", True
+        view.size_level = view.size_sig = view.expected = None
+        view.main = Mock()
+        view.visible = Mock(return_value=[{}])
+        view.main.getmaxyx.return_value = (16, 37)
+        with patch.object(watch.os, "write") as write, patch.object(watch.sys, "stdout") as out:
+            view.adopt_size()
+            self.assertEqual(view.size_level, "medium")
+            view.auto_fit()
+            write.assert_not_called()
+            view.visible.return_value = [{}, {}]          # a second tool starts
+            view.auto_fit()
+            write.assert_called_once_with(out.fileno(), b"\x1b[8;16;75t")
+            view.main.getmaxyx.return_value = (16, 75)
+            view.resized()                                 # our own resize: keep following
+            self.assertEqual(view.size_level, "medium")
+            view.layout = "portrait"                       # portrait stacks the panels
+            view.auto_fit()
+            write.assert_called_with(out.fileno(), b"\x1b[8;33;37t")
+            view.main.getmaxyx.return_value = (40, 90)     # dragged by hand
+            view.resized()
+            self.assertIsNone(view.size_level)
+            view.visible.return_value = [{}]
+            view.auto_fit()
+            self.assertEqual(write.call_count, 2)
+
     def test_portrait_limits(self):
         for h, w in [(12, 18), (24, 40), (40, 32)]:
             screen = self.render(h, w, {"5h": (25, None), "7d": (50, None)},

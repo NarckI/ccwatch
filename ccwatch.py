@@ -77,6 +77,8 @@ MODES = SOURCES + ("all", "both")
 # width scales with the number shown. Small: ring, % and time left. Medium:
 # adds header, timeline and 5h/7d rows. Large: big clock, models and burn rate.
 WINDOW_SIZES = ((33, 9), (37, 16), (49, 30))
+KEYS_LONG = "q quit  r reload  t 12/24h  c colours  f focus  s source  b gauge  p layout  +/- size  a auto"
+KEYS_SHORT = "q r t c f s b p +- a"
 # Which tool is being watched; for codex, the Usage object that holds the
 # latest official rate limits seen in its session logs.
 SOURCE = {"name": "claude", "usage": None}
@@ -743,6 +745,10 @@ class View:
             self.layout = cfg["layout"]
         if cfg.get("gauge") == "bar":
             self.gauge_style = "bar"
+        self.auto_size = cfg.get("auto_size", True)
+        self.size_level = None            # preset name the window follows (auto size)
+        self.size_sig = None              # (tools shown, layout) the size was picked for
+        self.expected = None              # (rows, cols) last requested from the terminal
 
     def switch_display(self, key):
         if key in (ord("b"), ord("B")):
@@ -772,6 +778,7 @@ class View:
         self.BOLD = curses.A_BOLD
         self.notice = ("", 0)
         self.set_theme(self.args.theme)
+        self.adopt_size()
 
     def set_theme(self, name):
         if name not in THEMES:
@@ -842,6 +849,23 @@ class View:
             ]
         return [(n * cols + n - 1, rows) for cols, rows in WINDOW_SIZES]
 
+    def preset_names(self):
+        return ("mini", "small", "medium", "large") if self.layout == "portrait" \
+            else ("small", "medium", "large")
+
+    def size_signature(self):
+        return (max(1, len(self.visible())), self.layout)
+
+    def request_size(self, cols, rows):
+        self.expected = (rows, cols)
+        if self.main.getmaxyx() == (rows, cols):
+            return False
+        try:
+            os.write(sys.stdout.fileno(), f"\x1b[8;{rows};{cols}t".encode())
+        except OSError:
+            pass
+        return True
+
     def resize_window(self, step=0, preset=None):
         """Ask the terminal to resize itself (xterm CSI 8 t; GNOME Terminal,
         xterm, Konsole). Maximized or tiled windows ignore it."""
@@ -858,13 +882,47 @@ class View:
                 self.notice = ("largest size" if step > 0 else "smallest size", time.time() + 2)
                 return
         cols, rows = sizes[preset]
-        try:
-            os.write(sys.stdout.fileno(), f"\x1b[8;{rows};{cols}t".encode())
-        except OSError:
-            pass
-        names = ("mini", "small", "medium", "large")
-        name = names[preset if self.layout == "portrait" else preset + 1]
-        self.notice = (f"size: {name} {cols}x{rows}", time.time() + 2)
+        self.request_size(cols, rows)
+        self.size_level = self.preset_names()[preset]
+        self.size_sig = self.size_signature()
+        self.notice = (f"size: {self.size_level} {cols}x{rows}", time.time() + 2)
+
+    def adopt_size(self):
+        """At start, follow a preset only if the window is already at one."""
+        h, w = self.main.getmaxyx()
+        for name, (cols, rows) in zip(self.preset_names(), self.window_sizes()):
+            if (rows, cols) == (h, w):
+                self.size_level, self.expected = name, (rows, cols)
+        self.size_sig = self.size_signature()
+
+    def auto_fit(self):
+        """Keep the chosen preset as tools come and go or the layout changes."""
+        sig = self.size_signature()
+        if sig == self.size_sig:
+            return
+        self.size_sig = sig
+        if not (self.auto_size and self.size_level):
+            return
+        names = self.preset_names()
+        level = self.size_level if self.size_level in names else "small"
+        cols, rows = self.window_sizes()[names.index(level)]
+        if self.request_size(cols, rows):
+            self.notice = (f"auto size: {level} {cols}x{rows}", time.time() + 2)
+
+    def resized(self):
+        """A resize we did not ask for means the user sized the window by hand."""
+        if self.expected and self.main.getmaxyx() != self.expected:
+            self.size_level = self.expected = None
+
+    def toggle_auto_size(self):
+        self.auto_size = not self.auto_size
+        cfg = load_config()
+        cfg["auto_size"] = self.auto_size
+        save_config(cfg)
+        self.notice = (f"auto size {'on' if self.auto_size else 'off'}", time.time() + 2)
+        if self.auto_size:
+            self.size_sig = None
+            self.auto_fit()
 
     # ---- helpers
     def put(self, y, x, text, attr=0):
@@ -1415,9 +1473,9 @@ class View:
                 self.put(y, x0 + lab, "-", self.DIM)
 
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  b gauge  p layout  +/- size"
+            keys = KEYS_LONG
             if len(keys) > W:
-                keys = "q r t c f s b p +-"
+                keys = KEYS_SHORT
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -1473,10 +1531,10 @@ class View:
         finally:
             self.scr, self.panel_mode = main, False
         if footer:
-            keys = "q quit  r reload  t 12/24h  c colours  f focus  s source  b gauge  p layout  +/- size"
+            keys = KEYS_LONG
             x0 = 2 if w > 40 else 0
             if len(keys) > w - x0 - 1:
-                keys = "q r t c f s b p +-"
+                keys = KEYS_SHORT
             self.put(h - 1, x0, keys, self.DIM)
             if time.time() < self.notice[1]:
                 self.put(h - 1, x0 + len(keys) + 3, self.notice[0], self.ACCENT | self.BOLD)
@@ -1530,10 +1588,12 @@ class View:
             else:
                 self.use(visible[0])
                 self.draw()
+            self.auto_fit()
             k = self.scr.getch()
             if k in (ord("q"), ord("Q"), 27):
                 return
             if k == curses.KEY_RESIZE:
+                self.resized()
                 self.scr.clear()
             if k in (ord("r"), ord("R")):
                 self.refresh_all(force=True)
@@ -1546,6 +1606,8 @@ class View:
                 self.switch_display(k)
             elif k in (ord("c"), ord("C")):
                 self.next_theme()
+            elif k in (ord("a"), ord("A")):
+                self.toggle_auto_size()
             elif k in (ord("s"), ord("S")):
                 self.next_source()
             elif k in (ord("+"), ord("=")):

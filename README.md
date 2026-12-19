@@ -28,6 +28,7 @@ Press `b` to switch usage and quota gauges between circles and bars. The session
 Press `p` to cycle through automatic layout, portrait and landscape. Portrait stacks tool panels and, when space permits, the two focus limits. Landscape puts panels side by side. Both settings are saved with the theme.
 
 Keys: `q` quit, `r` reload now, `t` switch 12/24-hour, `c` next colour theme, `f` focus mode (AI tool and detected plan above the timer, with 5h and 7d gauges when both are available and a weekly countdown when the reset time is known), `s` cycle through active tools and groups, `-` / `+` shrink or grow the terminal window to the next preset (`1` small, `2` medium, `3` large; sized for the number of tools shown; works in GNOME Terminal, xterm and Konsole, not when the window is maximized or tiled).
+The window follows the chosen size automatically: when a tool starts or goes idle, or you change the layout with `p`, ccwatch resizes the terminal to the same preset for the new panel count (for example medium for one tool becomes medium for two). Resizing the window by hand stops this until you pick a size again; `a` turns auto size off or on (saved).
 In portrait, `0` selects mini (33×15) and `1` selects small (33×28) regardless of the number of tools. Press `-` from small to reach mini.
 
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
