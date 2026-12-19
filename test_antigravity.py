@@ -69,7 +69,8 @@ class AntigravityTests(unittest.TestCase):
                          {"group": "Gemini", "window": "5h", "left": 75.0,
                           "reset": now.timestamp() + 3600}]
         label, clock, _ = usage.lines(now, focus=True)
-        self.assertEqual((label, clock), ("ANTIGRAVITY  UNTIL WEEKLY RESET", "72:00"))
+        self.assertEqual((label, clock), ("ANTIGRAVITY  UNTIL WEEKLY RESET", "3d 00:00"))
+        self.assertEqual(usage.lines(now)[1], "3d 00:00:00")
         self.assertEqual(usage.quota[0], 40.0)
         self.assertEqual(usage.quota[1][0], "weekly Gemini left")
 

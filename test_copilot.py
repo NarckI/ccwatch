@@ -22,11 +22,22 @@ class CopilotTests(unittest.TestCase):
     def summary(self):
         return watch.once_line("copilot", self.args, str(self.root))
 
+    def test_monthly_reset(self):
+        usage = watch.CopilotUsage(self.root)
+        for stamp, expected in [
+            ("2027-01-01T07:59:59+08:00", "00:00:01"),
+            ("2027-01-01T08:00:00+08:00", "31d 00:00:00"),
+            ("2028-02-01T12:00:00+00:00", "28d 12:00:00"),
+        ]:
+            now = watch.datetime.fromisoformat(stamp)
+            self.assertEqual(usage.lines(now)[1], expected)
+        self.assertEqual(usage.lines(now, focus=True)[1], "28d 12:00")
+
     def test_open_and_stale_session(self):
         (self.root.parent / "open-sessions-state.json").write_text('{"test": {}}')
         self.assertIsNone(self.summary())
         (self.session / f"inuse.{os.getpid()}.lock").touch()
-        self.assertIn("OPEN", self.summary())
+        self.assertIn("until monthly reset", self.summary())
         with patch.object(os, "kill", side_effect=ProcessLookupError):
             self.assertIsNone(self.summary())
 
@@ -44,7 +55,7 @@ class CopilotTests(unittest.TestCase):
         checkpoint = {"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 224167500}}
         log.write_text("\n".join(map(json.dumps, [event, event, checkpoint, checkpoint])) + "\n")
         summary = self.summary()
-        self.assertIn("elapsed  5:00:", summary)
+        self.assertIn("until monthly reset", summary)
         self.assertIn("31 tokens  1 call", summary)
         self.assertIn("0.2242 AI credits", summary)
         usage = watch.CopilotUsage(self.root)

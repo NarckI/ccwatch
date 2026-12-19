@@ -132,6 +132,7 @@ FONT = {
     "6": ["█████", "█    ", "█████", "█   █", "█████"],
     "7": ["█████", "    █", "   █ ", "  █  ", "  █  "],
     "8": ["█████", "█   █", "█████", "█   █", "█████"],
+    "d": ["    █", "    █", "█████", "█   █", "█████"],
     "9": ["█████", "█   █", "█████", "    █", "█████"],
     ":": ["   ", " █ ", "   ", " █ ", "   "],
     " ": ["  ", "  ", "  ", "  ", "  "],
@@ -323,6 +324,16 @@ class CopilotSession:
             self.complete = False
 
 
+def reset_clock(seconds, focus):
+    left = max(0, math.ceil(seconds))
+    if focus:
+        left = (left + 59) // 60 * 60
+    days, rest = divmod(left, 86400)
+    prefix = f"{days}d " if days else ""
+    clock = f"{prefix}{rest // 3600:02d}:{rest % 3600 // 60:02d}"
+    return clock if focus else clock + f":{rest % 60:02d}"
+
+
 class CopilotUsage:
     def __init__(self, root, live=None):
         self.root = Path(root)
@@ -338,10 +349,9 @@ class CopilotUsage:
             return
         if not isinstance(sessions, dict):
             return
-        for name, state in sessions.items():
+        for name in sessions:
             if not name or Path(name).name != name or name == "..":
                 continue
-            opened = parse_ts(state.get("openedAt")) if isinstance(state, dict) else None
             path = self.root / name
             for lock in path.glob("inuse.*.lock"):
                 try:
@@ -351,16 +361,15 @@ class CopilotUsage:
                     os.kill(pid, 0)
                 except (OSError, ValueError, OverflowError):
                     continue
-                yield path, opened if opened and opened.tzinfo else None
+                yield path
                 break
 
     def poll(self):
         self.quota = copilot_quota()
 
     def reload(self):
-        opened = dict(self.open_sessions())
+        opened = list(self.open_sessions())
         self.sessions = {path: self.sessions.get(path) or CopilotSession() for path in opened}
-        self.started = min((dt for dt in opened.values() if dt), default=None)
         for path, session in self.sessions.items():
             session.read(path / "events.jsonl")
         if opened and self.live and time.monotonic() >= self.next_poll:
@@ -371,14 +380,11 @@ class CopilotUsage:
                 threading.Thread(target=self.poll, daemon=True).start()
 
     def lines(self, now, focus=False):
-        count = len(self.sessions)
-        label = "COPILOT  ELAPSED" if count == 1 else f"COPILOT  {count} OPEN · OLDEST"
-        clock = "OPEN"
-        if self.started:
-            elapsed = max(0, int((now - self.started).total_seconds()))
-            clock = f"{elapsed // 3600}:{elapsed % 3600 // 60:02d}"
-            if not focus:
-                clock += f":{elapsed % 60:02d}"
+        utc = now.astimezone(timezone.utc)
+        first = utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        reset = (first + timedelta(days=31)).replace(day=1)
+        label = "COPILOT  UNTIL MONTHLY RESET"
+        clock = reset_clock((reset - utc).total_seconds(), focus)
         sessions = self.sessions.values()
         tokens = sum(s.tokens for s in sessions)
         calls = sum(s.calls for s in sessions)
@@ -529,17 +535,16 @@ class AntigravityUsage:
             x["left"] >= 99.95 and x["reset"] >= now.timestamp() + span.get(x["window"], 0) - 120)]
         b = min(started, key=lambda x: (x["left"], x["reset"]), default=None)
         if b:
-            left = max(0, int(b["reset"] - now.timestamp()))
+            clock = reset_clock(b["reset"] - now.timestamp(), focus)
             label = "ANTIGRAVITY  UNTIL " + ("5H" if b["window"] == "5h" else b["window"].upper()) + " RESET"
         elif self.started:
             left = max(0, int((now - self.started).total_seconds()))
             label = "ANTIGRAVITY  ELAPSED" if count == 1 else f"ANTIGRAVITY  {count} OPEN · OLDEST"
+            clock = f"{left // 3600}:{left % 3600 // 60:02d}"
+            if not focus:
+                clock += f":{left % 60:02d}"
         else:
             return "ANTIGRAVITY", "OPEN", [f"{count} {'session' if count == 1 else 'sessions'} open"]
-        if focus:
-            clock = f"{(left + 59) // 3600}:{(left + 59) % 3600 // 60:02d}"
-        else:
-            clock = f"{left // 3600}:{left % 3600 // 60:02d}:{left % 60:02d}"
         details = [f"{x['group']} {x['window']} {x['left']:.0f}% left" for x in self.buckets]
         details.append(f"{count} {'session' if count == 1 else 'sessions'} open")
         return label, clock, details
@@ -1370,7 +1375,9 @@ class View:
                 self.scr.refresh()
             return
         if height < 5:
-            title = f"{label}  {clock}" if agy else f"COPILOT  {clock} elapsed"
+            title = f"{label}  {clock}"
+            if len(title) > w:
+                title = f"{name} {clock}" if len(name) + len(clock) < w else clock
             self.put(0, max(0, (w - len(title)) // 2), title, self.ACCENT)
             row, cw = 1, min(60, w - 2)
         else:
