@@ -1,6 +1,6 @@
 # ccwatch
 
-A quiet terminal monitor for Claude Code, Codex and GitHub Copilot CLI usage. It reads the local
+A quiet terminal monitor for Claude Code, Codex, GitHub Copilot CLI and Google Antigravity CLI usage. It reads the local
 Claude Code logs (`~/.claude/projects`) or Codex session logs (`~/.codex/sessions`), groups usage into 5-hour windows and shows the time
 left until the window resets as a big digital clock. No emojis or icons.
 
@@ -13,7 +13,7 @@ The usage figures and plan are sample data.
 ## Usage
 
 ```
-ccwatch                 # watch all three tools
+ccwatch                 # watch every tool
 ccwatch --claude --plan max5     # compare against fixed plan limits (pro, max5, max20)
 ccwatch --24h           # 24-hour clock
 ccwatch --once          # one-line summary, for scripts
@@ -21,6 +21,7 @@ ccwatch --focus         # timer and usage limits (f key toggles)
 ccwatch --theme amber   # colour theme (see --themes for the list)
 ccwatch --codex         # watch Codex only
 ccwatch --copilot       # watch GitHub Copilot CLI only
+ccwatch --antigravity   # watch Antigravity CLI (agy) only; --agy for short
 ccwatch --both          # Claude Code and Codex at the same time
 ```
 
@@ -34,8 +35,9 @@ In portrait, `0` selects mini (33×15) and `1` selects small (33×28) regardless
 The clock grows with the window; in a small window the info rows are hidden before the clock shrinks.
 For Codex signed in with ChatGPT, the real 5-hour and weekly limits come straight from its session logs.
 Copilot appears only while the CLI session registry and a live process lock indicate an open session. The timer counts up from opening (oldest if several are open). Tokens excluding cache reads, calls and estimated AI credits cover the full history of the open conversations, including resumed work. Credit estimates use reported nano-AI units divided by one billion. The CLI's account.getQuota supplies the remaining monthly percentage when available, refreshed every minute. Custom data folders skip account queries. IDE chats are outside this integration.
+Antigravity appears while an interactive or print-mode `agy` process is running (its own subcommands such as `agy usage` or `agy server` do not count). Its conversations are stored as protobuf, so there are no token counts; instead ccwatch runs `agy usage --json` every two minutes and shows the bucket that runs out first (weekly on Free and AI Plus, 5-hour and weekly on AI Pro and Ultra). The clock counts down to that bucket's reset; a bucket that is still full with its reset a whole window away has not started yet, so the clock counts up from opening instead.
 
-Only tools with an open Copilot CLI session, an active local usage window or an ongoing official five-hour countdown appear. If none are active, ccwatch exits silently. This also applies to `--once`.
+Only tools with an open Copilot CLI or Antigravity session, an active local usage window or an ongoing official five-hour countdown appear. If none are active, ccwatch exits silently. This also applies to `--once`.
 
 In automatic layout with multiple active tools, panels sit side by side in a wide terminal and one above the other otherwise; `--once` prints a line for each.
 Each launch defaults to all three tools. The last theme is saved in `~/.config/ccwatch/config.json`.

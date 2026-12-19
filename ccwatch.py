@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ccwatch: a quiet terminal monitor for Claude Code, Codex and GitHub Copilot CLI usage.
+"""ccwatch: a quiet terminal monitor for Claude Code, Codex, GitHub Copilot CLI and Antigravity CLI usage.
 
 Reads the Claude Code logs in ~/.claude/projects (or the Codex session logs in
 ~/.codex/sessions with --codex), groups usage into 5-hour
@@ -70,7 +70,7 @@ OFFICIAL_TTL = 600                     # older than this: still used, but shown 
 CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
 
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-SOURCES = ("claude", "codex", "copilot")
+SOURCES = ("claude", "codex", "copilot", "antigravity")
 GROUPS = {"both": ("claude", "codex"), "all": SOURCES}
 MODES = SOURCES + ("all", "both")
 # Window presets per panel (cols, rows); panels sit side by side, so the
@@ -85,6 +85,8 @@ SOURCE = {"name": "claude", "usage": None}
 
 
 def default_data(source):
+    if source == "antigravity":
+        return str(Path.home() / ".gemini" / "antigravity-cli")
     if source == "copilot":
         return str(Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state")
     return str(CODEX_HOME / "sessions" if source == "codex" else Path.home() / ".claude" / "projects")
@@ -387,6 +389,162 @@ class CopilotUsage:
         return label, clock, details
 
 
+AGY_EVERY = 120                        # s between `agy usage` calls (~8 s, ~0.7 s CPU each)
+# agy subcommands that are not a working session
+AGY_TOOLS = {"usage", "server", "login", "logout", "mcp", "models", "help", "update",
+             "changelog", "conversations", "plugin", "plugins", "install", "agent",
+             "agents", "mic-serve", "remote-control"}
+
+
+def agy_window(bucket):
+    """'5h', 'weekly' or the raw name of an Antigravity quota window."""
+    window = str(bucket.get("window") or bucket.get("id") or "").lower()
+    if "week" in window or window in ("7d", "7-day"):
+        return "weekly"
+    if "5" in window or "hour" in window:
+        return "5h"
+    return window or "quota"
+
+
+def agy_quota(payload):
+    """Buckets from `agy usage --json`: [{group, window, left %, reset ts}]."""
+    out = []
+    data = ((payload.get("command") or {}).get("data") or {}) if isinstance(payload, dict) else {}
+    for group in data.get("groups") or ():
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "").removesuffix(" Models").strip() or "Antigravity"
+        for b in group.get("buckets") or ():
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            reset = parse_ts(b.get("reset_time")) if isinstance(b.get("reset_time"), str) else None
+            if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0 <= frac <= 1.01:
+                continue
+            out.append({"group": name, "window": agy_window(b), "left": min(100.0, frac * 100),
+                        "reset": reset.timestamp() if reset and reset.tzinfo else None})
+    return out
+
+
+class AntigravityUsage:
+    """Google Antigravity CLI (`agy`). Its conversations are protobuf, so
+    there are no local token counts; active = an agy session process is
+    running, numbers = `agy usage --json` (weekly on Free/Plus, 5-hour and
+    weekly buckets on Pro/Ultra)."""
+
+    def __init__(self, root, live=None, proc="/proc"):
+        self.root = Path(root)
+        self.live = live
+        self.proc = Path(proc)
+        self.sessions = {}
+        self.buckets = []
+        self.polling = set()
+        self.next_poll = 0
+
+    def running(self):
+        """{pid: start datetime} of agy session processes."""
+        found = {}
+        try:
+            entries = list(self.proc.iterdir())
+        except OSError:
+            return found
+        tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        boot = None
+        for entry in entries:
+            if not entry.name.isdigit() or int(entry.name) in self.polling:
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if not argv or Path(argv[0].decode(errors="replace")).name != "agy":
+                continue
+            if len(argv) > 1 and argv[1].decode(errors="replace") in AGY_TOOLS:
+                continue
+            started = None
+            try:
+                stat = (entry / "stat").read_text()
+                ticks = int(stat.rsplit(")", 1)[1].split()[19])
+                if boot is None:
+                    boot = next(float(l.split()[1]) for l in (self.proc / "stat").read_text().splitlines()
+                                if l.startswith("btime "))
+                started = datetime.fromtimestamp(boot + ticks / tick, timezone.utc)
+            except (OSError, ValueError, IndexError, StopIteration):
+                pass
+            found[int(entry.name)] = started
+        return found
+
+    def poll(self):
+        try:
+            p = subprocess.Popen(["agy", "usage", "--json"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return
+        self.polling.add(p.pid)
+        try:
+            out, _ = p.communicate(timeout=30)
+            buckets = agy_quota(json.loads(out))
+            if buckets:
+                self.buckets = buckets
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+        except (ValueError, TypeError, AttributeError):
+            pass
+        finally:
+            self.polling.discard(p.pid)
+
+    def reload(self):
+        self.sessions = self.running()
+        self.started = min((dt for dt in self.sessions.values() if dt), default=None)
+        now = time.time()
+        self.buckets = [b for b in self.buckets if not b["reset"] or b["reset"] > now]
+        if self.sessions and self.live and time.monotonic() >= self.next_poll:
+            self.next_poll = time.monotonic() + AGY_EVERY
+            if self.live == "once":
+                self.poll()
+            else:
+                threading.Thread(target=self.poll, daemon=True).start()
+
+    def binding(self):
+        """The bucket that runs out first: least left, then soonest reset."""
+        if not self.buckets:
+            return None
+        return min(self.buckets, key=lambda b: (b["left"], b["reset"] or math.inf))
+
+    @property
+    def quota(self):
+        b = self.binding()
+        if not b:
+            return None
+        window = "5-hour" if b["window"] == "5h" else b["window"]
+        return b["left"], (f"{window} {b['group']} left", f"{window} left", "left")
+
+    def lines(self, now, focus=False):
+        count = len(self.sessions)
+        # A full bucket whose reset sits a whole window away has not started
+        # (rolling window): no countdown for it yet.
+        span = {"5h": 5 * 3600, "weekly": 7 * 86400}
+        started = [x for x in self.buckets if x["reset"] and not (
+            x["left"] >= 99.95 and x["reset"] >= now.timestamp() + span.get(x["window"], 0) - 120)]
+        b = min(started, key=lambda x: (x["left"], x["reset"]), default=None)
+        if b:
+            left = max(0, int(b["reset"] - now.timestamp()))
+            label = "ANTIGRAVITY  UNTIL " + ("5H" if b["window"] == "5h" else b["window"].upper()) + " RESET"
+        elif self.started:
+            left = max(0, int((now - self.started).total_seconds()))
+            label = "ANTIGRAVITY  ELAPSED" if count == 1 else f"ANTIGRAVITY  {count} OPEN · OLDEST"
+        else:
+            return "ANTIGRAVITY", "OPEN", [f"{count} {'session' if count == 1 else 'sessions'} open"]
+        if focus:
+            clock = f"{(left + 59) // 3600}:{(left + 59) % 3600 // 60:02d}"
+        else:
+            clock = f"{left // 3600}:{left % 3600 // 60:02d}:{left % 60:02d}"
+        details = [f"{x['group']} {x['window']} {x['left']:.0f}% left" for x in self.buckets]
+        details.append(f"{count} {'session' if count == 1 else 'sessions'} open")
+        return label, clock, details
+
+
 class CodexUsage(Usage):
     """Reads the Codex rollout logs (~/.codex/sessions/YYYY/MM/DD/*.jsonl).
 
@@ -555,7 +713,7 @@ class CodexUsage(Usage):
 
 
 def subscription(usage):
-    if isinstance(usage, CopilotUsage):
+    if isinstance(usage, (CopilotUsage, AntigravityUsage)):
         return "Unknown"
     if isinstance(usage, CodexUsage):
         name = (usage.rl or {}).get("plan_type")
@@ -580,6 +738,8 @@ def make_usage(source, data, live=None):
     live = live if data == default_data(source) else None
     if source == "copilot":
         u = CopilotUsage(data, live)
+    elif source == "antigravity":
+        u = AntigravityUsage(data, live)
     else:
         u = CodexUsage(data, live) if source == "codex" else Usage(data)
     SOURCE["name"], SOURCE["usage"] = source, u
@@ -661,7 +821,7 @@ def read_official(now):
     or the last rate_limits in the session logs (Codex), however old (usage
     only goes up until the reset). A window drops out once its reset time has
     passed; then the local estimate takes over again."""
-    if SOURCE["name"] == "copilot":
+    if SOURCE["name"] in ("copilot", "antigravity"):
         return None
     if SOURCE["name"] == "codex":
         d = SOURCE["usage"].official() if SOURCE["usage"] else None
@@ -1168,7 +1328,7 @@ class View:
             return
         self.usage.reload()
         self.last_load = time.time()
-        if self.source == "copilot":
+        if self.source in ("copilot", "antigravity"):
             return
         self.cur["plan"] = subscription(self.usage)
         now = datetime.now(timezone.utc)
@@ -1188,10 +1348,16 @@ class View:
         }
 
     def draw_copilot(self, h, w, now):
+        """Copilot and Antigravity: a clock, one quota gauge, detail lines."""
+        agy = isinstance(self.usage, AntigravityUsage)
+        name = "Antigravity" if agy else "Copilot"
         label, clock, details = self.usage.lines(now, self.focus)
         footer = h >= 6 and not self.panel_mode
         height = h - int(footer)
         quota = self.usage.quota
+        if self.cur.get("had_quota", bool(quota)) != bool(quota) and hasattr(self, "main"):
+            self.main.clear()               # layout jumps when the quota arrives
+        self.cur["had_quota"] = bool(quota)
         if self.focus and quota:
             details = []
         quota_h = min(9, height // 2) if quota else 0
@@ -1199,12 +1365,12 @@ class View:
         if quota and (h <= 9 or w < 32):
             remaining, _ = quota
             self.compact_gauge(h, w, remaining, self.level(100 - remaining),
-                               "Copilot left", clock)
+                               f"{name} left", clock)
             if not self.panel_mode:
                 self.scr.refresh()
             return
         if height < 5:
-            title = f"COPILOT  {clock} elapsed"
+            title = f"{label}  {clock}" if agy else f"COPILOT  {clock} elapsed"
             self.put(0, max(0, (w - len(title)) // 2), title, self.ACCENT)
             row, cw = 1, min(60, w - 2)
         else:
@@ -1219,7 +1385,7 @@ class View:
             colour = self.level(100 - remaining)
             pct = f"{remaining:.1f}%"
             offset = quota_h * 2 + 2
-            captions = (f"monthly {kind} left", "monthly left", "left")
+            captions = kind if isinstance(kind, tuple) else (f"monthly {kind} left", "monthly left", "left")
             caption = next((t for t in captions if offset + len(pct) + len(t) + 3 <= w), "")
             width = offset + len(pct) + (3 + len(caption) if caption else 0)
             x = max(0, (w - width) // 2)
@@ -1243,7 +1409,7 @@ class View:
         scr.erase()
         h, w = scr.getmaxyx()
         now = datetime.now(timezone.utc)
-        if self.source == "copilot":
+        if self.source in ("copilot", "antigravity"):
             return self.draw_copilot(h, w, now)
         s = self.snap
         a = s["active"]
@@ -1556,7 +1722,7 @@ class View:
     def visible(self):
         now = datetime.now(timezone.utc)
         def active(panel):
-            if panel["source"] == "copilot":
+            if panel["source"] in ("copilot", "antigravity"):
                 return bool(panel["usage"].sessions)
             window = panel["snap"]["active"]
             return window and window["end"] > now
@@ -1632,6 +1798,11 @@ def once_line(source, args, data=None):
             pct, kind = u.quota
             details.append(f"{pct:.1f}% monthly {kind} left")
         return "  ".join([label.removeprefix("COPILOT  ").lower(), clock, *details])
+    if source == "antigravity":
+        if not u.sessions:
+            return None
+        label, clock, details = u.lines(datetime.now(timezone.utc))
+        return "  ".join([label.removeprefix("ANTIGRAVITY").strip().lower() or "open", clock, *details])
     prefix = f"Plan: {subscription(u)}  "
     now = datetime.now(timezone.utc)
     blocks = build_blocks(u.entries)
@@ -1655,11 +1826,13 @@ def once_line(source, args, data=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code, Codex and GitHub Copilot CLI usage.")
+    ap = argparse.ArgumentParser(description="Quiet terminal monitor for Claude Code, Codex, GitHub Copilot CLI and Antigravity CLI usage.")
     ap.add_argument("--source", choices=MODES, default="all",
                     help="which tool to watch (default: all)")
     ap.add_argument("--copilot", dest="source", action="store_const", const="copilot", help="watch GitHub Copilot CLI")
-    ap.add_argument("--all", dest="source", action="store_const", const="all", help="watch all three tools")
+    ap.add_argument("--antigravity", "--agy", dest="source", action="store_const", const="antigravity",
+                    help="watch Google Antigravity CLI (agy)")
+    ap.add_argument("--all", dest="source", action="store_const", const="all", help="watch every tool")
     ap.add_argument("--codex", dest="source", action="store_const", const="codex", help="same as --source codex")
     ap.add_argument("--claude", dest="source", action="store_const", const="claude", help="same as --source claude")
     ap.add_argument("--both", dest="source", action="store_const", const="both",
@@ -1700,7 +1873,7 @@ def main():
             line = once_line(n, args, args.data if len(names) == 1 else None)
             if line is None:
                 continue
-            print(f"{n:<8}{line}" if len(names) > 1 else line)
+            print(f"{n:<12}{line}" if len(names) > 1 else line)
         return
 
     os.environ.setdefault("ESCDELAY", "25")
