@@ -12,11 +12,14 @@ import curses
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -67,9 +70,10 @@ CUSTOM_FALLBACK = (19_000, 100.0, 250)
 OFFICIAL_FILE = Path.home() / ".claude-monitor" / "statusline" / "latest.json"
 OFFICIAL_TTL = 600                     # older than this: still used, but shown with its age
 
-CONFIG_FILE = Path.home() / ".config" / "ccwatch" / "config.json"
+CONFIG_ROOT = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
+CONFIG_FILE = CONFIG_ROOT / "ccwatch" / "config.json"
+LEGACY_CONFIG = Path.home() / ".config" / "ccwatch" / "config.json"
 
-CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 SOURCES = ("claude", "codex", "copilot", "antigravity")
 GROUPS = {"both": ("claude", "codex"), "all": SOURCES}
 MODES = SOURCES + ("all", "both")
@@ -84,12 +88,136 @@ KEYS_SHORT = "q r t c f s b p +- a"
 SOURCE = {"name": "claude", "usage": None}
 
 
+def cli_path(name):
+    return shutil.which(name) or shutil.which(name, path=str(Path.home() / ".local/bin"))
+
+
+# Each location is a tool home. Only descend into tool-specific log trees.
+TOOL_DIRS = {
+    "claude": ("claude", "Claude", "claude-code", "Claude Code"),
+    "codex": ("codex", "Codex", "OpenAI/Codex"),
+    "copilot": ("copilot", "github-copilot", "GitHub Copilot"),
+    "antigravity": ("gemini/antigravity-cli", "antigravity-cli", "antigravity", "Antigravity"),
+}
+LOG_DIR = {"claude": "projects", "codex": "sessions", "copilot": "session-state", "antigravity": ""}
+EXTENSIONS = {
+    "claude": ("anthropic.claude-code",),
+    "codex": ("openai.chatgpt", "openai.codex"),
+    "copilot": ("github.copilot", "github.copilot-chat", "GitHub.copilot", "GitHub.copilot-chat"),
+    "antigravity": ("google.antigravity",),
+}
+
+
 def default_data(source):
-    if source == "antigravity":
-        return str(Path.home() / ".gemini" / "antigravity-cli")
-    if source == "copilot":
-        return str(Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state")
-    return str(CODEX_HOME / "sessions" if source == "codex" else Path.home() / ".claude" / "projects")
+    variable = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME",
+                "copilot": "COPILOT_HOME", "antigravity": "ANTIGRAVITY_HOME"}[source]
+    directory = Path(os.getenv(variable) or Path.home() / ("." + TOOL_DIRS[source][0]))
+    return str(directory.expanduser() / LOG_DIR[source])
+
+
+def matches(directory, pattern):
+    try:
+        yield from directory.glob(pattern)
+    except OSError:
+        return
+
+
+def is_directory(path):
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def storage_bases(home):
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        if os.getenv(key):
+            yield Path(os.environ[key]).expanduser()
+    for base in (home, *matches(home, ".var/app/*"), *matches(home, "snap/*/current"),
+                 *matches(home, "snap/*/common")):
+        yield base
+        for suffix in (".config", ".local/share", ".local/state", "Library/Application Support"):
+            yield base / suffix
+        if base.parent == home / ".var/app":
+            for suffix in ("config", "data", "state", "data/state"):
+                yield base / suffix
+
+
+def editor_locations(base, source):
+    for editor in ("Code", "Code - Insiders", "Cursor", "VSCodium"):
+        app = base / editor
+        if not is_directory(app):
+            continue
+        user = app / "User"
+        for storage in (user / "globalStorage", *matches(user, "profiles/*/globalStorage"),
+                        *matches(user, "workspaceStorage/*"), *matches(app, "logs/*/window*/exthost")):
+            for identifier in EXTENSIONS[source]:
+                extension = storage / identifier
+                if is_directory(extension):
+                    yield extension
+
+
+def tool_locations(source):
+    home = Path.home()
+    default = Path(default_data(source))
+    yield default.parent if LOG_DIR[source] else default
+    for base in dict.fromkeys(storage_bases(home)):
+        if not is_directory(base):
+            continue
+        yield base / ("." + TOOL_DIRS[source][0])
+        if source == "antigravity":
+            yield base / ".antigravity"
+            yield base / ".gemini/antigravity"
+        if base != home:
+            for name in TOOL_DIRS[source]:
+                yield base / name
+        for extension in editor_locations(base, source):
+            yield extension
+            yield extension / ("." + TOOL_DIRS[source][0])
+            yield extension / TOOL_DIRS[source][0]
+
+
+def candidates(source):
+    for directory in dict.fromkeys(tool_locations(source)):
+        if not is_directory(directory):
+            continue
+        yield directory / LOG_DIR[source]
+        if source == "codex":
+            yield directory / "archived_sessions"
+        if directory.name in EXTENSIONS[source] and source in ("claude", "codex"):
+            # Some extensions store JSONL directly or under logs/.
+            yield directory
+
+
+def discover_data(source):
+    # Keep the original spelling for sibling credentials and session registries.
+    roots = {}
+    for path in candidates(source):
+        try:
+            if (path.is_dir()
+                    or source == "copilot" and (path.parent / "config.json").is_file()
+                    or source == "claude" and (path.parent / ".credentials.json").is_file()):
+                roots.setdefault(path.resolve(), path)
+        except (OSError, RuntimeError):
+            continue
+    return tuple(roots.values())
+
+
+class DataLocations:
+    def __init__(self, root):
+        self.automatic = root is None
+        self.root = Path(root).expanduser() if root is not None else Path(default_data(self.provider))
+        self.roots = ()
+        self.next_scan = 0
+        self.refresh_roots()
+
+    def refresh_roots(self):
+        if not self.automatic:
+            self.roots = (self.root,)
+        elif time.monotonic() >= self.next_scan:
+            self.roots = discover_data(self.provider)
+            self.next_scan = time.monotonic() + 15
+
 
 # Colour themes: accent (header, timeline), clock, ok, warn, bad.
 # Each colour is (256-colour number, 8-colour fallback); None = terminal default.
@@ -108,17 +236,98 @@ THEMES = {
 
 def load_config():
     try:
-        return json.loads(CONFIG_FILE.read_text())
+        path = CONFIG_FILE if CONFIG_FILE.exists() else LEGACY_CONFIG
+        cfg = json.loads(path.read_text())
+        return cfg if isinstance(cfg, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def save_config(cfg):
     try:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+        atomic_write(CONFIG_FILE.resolve(), (json.dumps(cfg, indent=2) + "\n").encode())
     except OSError:
         pass
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def statusline_hook(previous):
+    raw = sys.stdin.buffer.read()
+    try:
+        limits = json.loads(raw).get("rate_limits")
+        if isinstance(limits, dict) and limits:
+            atomic_write(OFFICIAL_FILE, json.dumps({"rate_limits": limits}).encode())
+    except (ValueError, AttributeError, OSError):
+        pass  # A failed capture must never suppress the user's status line.
+    if previous:
+        shell = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+        return subprocess.run(previous["command"], shell=True, executable=shell, input=raw).returncode
+    print("Claude Code")
+    return 0
+
+
+def manage_hook(remove=False):
+    """Keep the original statusLine in the quoted command, scoped to these settings."""
+    settings = (Path(default_data("claude")).parent / "settings.json").resolve()
+    helper = OFFICIAL_FILE.with_name("ccwatch.py")
+    before = settings.read_bytes() if settings.exists() else None
+    doc = json.loads(before) if before is not None else {}
+    if not isinstance(doc, dict):
+        raise ValueError("expected a JSON object")
+    old = doc.get("statusLine")
+    command = old.get("command") if isinstance(old, dict) else None
+    if old is not None and (not isinstance(command, str) or not command.strip()
+                            or old.get("type", "command") != "command"):
+        return False
+
+    # Only unwrap commands matching our complete generated form.
+    previous = old
+    owned = False
+    if command and "--statusline-hook" in command:
+        parts = shlex.split(command)
+        if (len(parts) != 5 or parts[1] != "-I" or parts[3] != "--statusline-hook"
+                or Path(parts[2]).name != helper.name or shlex.join(parts) != command):
+            return False
+        previous = json.loads(parts[4])
+        owned = True
+    if remove:
+        if not owned:
+            return False
+        if previous is None:
+            doc.pop("statusLine")
+        else:
+            doc["statusLine"] = previous
+    else:
+        if not owned and command and "claude-monitor/statusline" in command:
+            return False
+        # A private standalone copy survives moving or deleting the checkout.
+        source = Path(__file__).read_bytes()
+        if not helper.exists() or helper.read_bytes() != source:
+            atomic_write(helper, source)
+        wrapped = shlex.join([sys.executable, "-I", str(helper), "--statusline-hook",
+                              json.dumps(previous, separators=(",", ":"))])
+        if command == wrapped:
+            return False
+        doc["statusLine"] = {**(old or {}), "type": "command", "command": wrapped}
+
+    if before is not None:
+        with tempfile.NamedTemporaryFile(dir=settings.parent, prefix="settings.json.ccwatch-",
+                                         suffix=".bak", delete=False) as backup:
+            backup.write(before)
+    if (settings.read_bytes() if settings.exists() else None) != before:
+        raise OSError("settings changed during update")
+    atomic_write(settings, (json.dumps(doc, indent=2) + "\n").encode())
+    return True
 
 
 # Big digits, 5 rows each.
@@ -168,23 +377,60 @@ def entry_cost(e):
 
 def parse_ts(s):
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        stamp = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
     except (ValueError, AttributeError):
         return None
 
 
-class Usage:
+class Usage(DataLocations):
     """Incrementally reads the JSONL logs and keeps deduplicated entries."""
 
+    provider = "claude"
+
     def __init__(self, root):
-        self.root = Path(root)
+        super().__init__(root)
+        self.capture = None
         self.offsets = {}        # file -> bytes already read
         self.entries = []
         self.seen = set()
 
+    def found(self):
+        return bool(self.offsets or self.entries or getattr(self, "rl", None)
+                    or (self.provider == "claude" and self.automatic and self.capture))
+
+    def latest_capture(self):
+        # Hook installation still targets only the current CLI configuration.
+        latest, modified = None, -1
+        for base in storage_bases(Path.home()):
+            for folder in (".claude-monitor", "claude-monitor"):
+                path = base / folder / "statusline/latest.json"
+                try:
+                    stamp = path.stat().st_mtime_ns
+                    if stamp > modified and path.is_file():
+                        latest, modified = path, stamp
+                except OSError:
+                    continue
+        return latest
+
+    def log_files(self):
+        seen = set()
+        for root in self.roots:
+            for path in matches(root, "**/*.jsonl"):
+                try:
+                    path = path.resolve()
+                    if path not in seen and path.is_file():
+                        seen.add(path)
+                        yield path
+                except (OSError, RuntimeError):
+                    continue
+
     def reload(self):
+        self.refresh_roots()
+        if self.automatic and self.provider == "claude":
+            self.capture = self.latest_capture()
         cutoff = datetime.now(timezone.utc) - HISTORY
-        for f in self.root.rglob("*.jsonl"):
+        for f in self.log_files():
             try:
                 st = f.stat()
             except OSError:
@@ -207,7 +453,11 @@ class Usage:
                 continue
             self.offsets[f] = start + end + 1
             for line in data[:end].splitlines():
-                self._add(line, cutoff, f)
+                try:
+                    self._add(line, cutoff, f)
+                except (TypeError, AttributeError, ValueError, OverflowError):
+                    # Extension storage may contain unrelated JSONL formats.
+                    continue
         self.entries = [e for e in self.entries if e["ts"] >= cutoff]
         self.entries.sort(key=lambda e: e["ts"])
 
@@ -216,6 +466,8 @@ class Usage:
             return
         try:
             d = json.loads(line)
+            if not isinstance(d, dict):
+                return
         except ValueError:
             return
         msg = d.get("message") if isinstance(d.get("message"), dict) else {}
@@ -247,14 +499,16 @@ class Usage:
         self.entries.append(e)
 
 
-def copilot_quota():
+def copilot_quota(on_plan=None):
     """Read the CLI's account allowance without opening a chat."""
     msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "account.getQuota", "params": {}})
     try:
-        result = subprocess.run(["copilot", "--headless", "--stdio"],
+        result = subprocess.run([cli_path("copilot") or "copilot", "--headless", "--stdio"],
                                 input=f"Content-Length: {len(msg)}\r\n\r\n{msg}".encode(),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
         payload = json.loads(result.stdout.split(b"\r\n\r\n", 1)[1])
+        if on_plan and isinstance(payload["result"], dict):
+            on_plan(payload["result"], payload["result"].get("account"))
         quotas = payload["result"]["quotaSnapshots"]
         for key, label in (("ai_credits", "AI credits"), ("premium_interactions", "premium")):
             q = quotas.get(key)
@@ -334,18 +588,61 @@ def reset_clock(seconds, focus):
     return clock if focus else clock + f":{rest % 60:02d}"
 
 
-class CopilotUsage:
+class QuotaUsage(DataLocations):
+    def found(self):
+        return bool(self.plan or any(is_directory(path) for path in self.roots))
+
+    def __init__(self, root):
+        self.plan = plan_label(self.provider)
+        super().__init__(root)
+
+    def refresh_roots(self):
+        super().refresh_roots()
+        for path in self.roots:
+            if self.plan:
+                break
+            directory = path.parent if self.provider == "copilot" else path
+            try:
+                self.update_plan(json.loads((directory / "config.json").read_bytes()))
+            except (ValueError, OSError):
+                pass
+
+    def update_plan(self, *sources):
+        override = plan_label(self.provider)
+        if override:
+            self.plan = override
+            return
+        for data in sources:
+            if not isinstance(data, dict):
+                continue
+            for key in ("copilotPlan", "copilot_plan", "plan", "planName", "plan_name",
+                        "planType", "plan_type", "subscriptionPlan", "subscription_plan",
+                        "subscriptionTier", "subscription_tier", "tier"):
+                value = data.get(key)
+                if isinstance(value, dict):
+                    value = value.get("displayName") or value.get("name")
+                if isinstance(value, str) and value.strip() and value.isprintable() and len(value) <= 32:
+                    self.plan = value.strip()
+                    return
+
+
+class CopilotUsage(QuotaUsage):
+    provider = "copilot"
+
     def __init__(self, root, live=None):
-        self.plan = plan_label("copilot")
-        self.root = Path(root)
+        super().__init__(root)
         self.sessions = {}
         self.live = live
         self.quota = None
         self.next_poll = 0
 
     def open_sessions(self):
+        for root in self.roots:
+            yield from self.registered_sessions(root)
+
+    def registered_sessions(self, root):
         try:
-            sessions = json.loads((self.root.parent / "open-sessions-state.json").read_text())
+            sessions = json.loads((root.parent / "open-sessions-state.json").read_text())
         except (OSError, ValueError):
             return
         if not isinstance(sessions, dict):
@@ -353,22 +650,24 @@ class CopilotUsage:
         for name in sessions:
             if not name or Path(name).name != name or name == "..":
                 continue
-            path = self.root / name
-            for lock in path.glob("inuse.*.lock"):
+            path = root / name
+            for lock in matches(path, "inuse.*.lock"):
                 try:
                     pid = int(lock.name.split(".")[1])
                     if pid <= 0:
                         continue
                     os.kill(pid, 0)
-                except (OSError, ValueError, OverflowError):
+                    resolved = path.resolve()
+                except (OSError, ValueError, OverflowError, RuntimeError):
                     continue
-                yield path
+                yield resolved
                 break
 
     def poll(self):
-        self.quota = copilot_quota()
+        self.quota = copilot_quota(self.update_plan)
 
     def reload(self):
+        self.refresh_roots()
         opened = list(self.open_sessions())
         self.sessions = {path: self.sessions.get(path) or CopilotSession() for path in opened}
         for path, session in self.sessions.items():
@@ -433,15 +732,16 @@ def agy_quota(payload):
     return out
 
 
-class AntigravityUsage:
+class AntigravityUsage(QuotaUsage):
     """Google Antigravity CLI (`agy`). Its conversations are protobuf, so
     there are no local token counts; active = an agy session process is
     running, numbers = `agy usage --json` (weekly on Free/Plus, 5-hour and
     weekly buckets on Pro/Ultra)."""
 
+    provider = "antigravity"
+
     def __init__(self, root, live=None, proc="/proc"):
-        self.plan = plan_label("antigravity")
-        self.root = Path(root)
+        super().__init__(root)
         self.live = live
         self.proc = Path(proc)
         self.sessions = {}
@@ -449,13 +749,39 @@ class AntigravityUsage:
         self.polling = set()
         self.next_poll = 0
 
+    def running_ps(self):
+        """Systems without Linux procfs, including macOS."""
+        found = {}
+        try:
+            rows = subprocess.check_output(["ps", "-U", str(os.getuid()), "-ww",
+                                            "-o", "pid=,etime=,args="],
+                                           stderr=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            return found
+        for row in rows.decode(errors="replace").splitlines():
+            try:
+                pid, elapsed, command = row.split(None, 2)
+                argv = shlex.split(command)
+                if (int(pid) in self.polling or not argv or Path(argv[0]).name != "agy"
+                        or len(argv) > 1 and argv[1] in AGY_TOOLS):
+                    continue
+                days, _, clock = elapsed.rpartition("-")
+                seconds = int(days or 0) * 86400
+                seconds += sum(int(v) * 60 ** i for i, v in enumerate(reversed(clock.split(":"))))
+                found[int(pid)] = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+            except (ValueError, OverflowError):
+                continue
+        return found
+
     def running(self):
         """{pid: start datetime} of agy session processes."""
         found = {}
         try:
+            if self.proc == Path("/proc") and not (self.proc / "stat").exists():
+                return self.running_ps()
             entries = list(self.proc.iterdir())
         except OSError:
-            return found
+            return self.running_ps()
         tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
         boot = None
         for entry in entries:
@@ -484,14 +810,16 @@ class AntigravityUsage:
 
     def poll(self):
         try:
-            p = subprocess.Popen(["agy", "usage", "--json"], stdin=subprocess.DEVNULL,
+            p = subprocess.Popen([cli_path("agy") or "agy", "usage", "--json"], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError:
             return
         self.polling.add(p.pid)
         try:
             out, _ = p.communicate(timeout=30)
-            buckets = agy_quota(json.loads(out))
+            payload = json.loads(out)
+            self.update_plan((payload.get("command") or {}).get("data"), payload.get("response"), payload)
+            buckets = agy_quota(payload)
             if buckets:
                 self.buckets = buckets
         except subprocess.TimeoutExpired:
@@ -503,6 +831,7 @@ class AntigravityUsage:
             self.polling.discard(p.pid)
 
     def reload(self):
+        self.refresh_roots()
         self.sessions = self.running()
         self.started = min((dt for dt in self.sessions.values() if dt), default=None)
         now = time.time()
@@ -559,6 +888,8 @@ class CodexUsage(Usage):
     session's running total_token_usage and, when signed in with ChatGPT, the
     official rate_limits (primary = 5h window, secondary = weekly)."""
 
+    provider = "codex"
+
     def __init__(self, root, live=None):
         super().__init__(root)
         self.state = {}          # file -> {"model", "total"}
@@ -569,7 +900,7 @@ class CodexUsage(Usage):
         # other devices, cloud tasks) would only show up after the next local
         # message. live = "bg" polls `codex app-server` in a thread every
         # LIVE_EVERY s, "once" asks once per reload, None never asks.
-        self.live_mode = live if shutil.which("codex") else None
+        self.live_mode = live if cli_path("codex") else None
         self.live = None         # (rl, ts) from the last successful poll
         self._lock = threading.Lock()
         self._thread = None
@@ -579,7 +910,7 @@ class CodexUsage(Usage):
         the call Codex's own UI polls. Returns rate_limits in the rollout-log
         shape, or None."""
         try:
-            p = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE,
+            p = subprocess.Popen([cli_path("codex") or "codex", "app-server"], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  text=True, start_new_session=True)
         except OSError:
@@ -656,6 +987,8 @@ class CodexUsage(Usage):
             return
         try:
             d = json.loads(line)
+            if not isinstance(d, dict):
+                return
         except ValueError:
             return
         p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
@@ -730,24 +1063,28 @@ def subscription(usage):
     if isinstance(usage, CodexUsage):
         name = (usage.rl or {}).get("plan_type")
     else:
-        try:
-            account = json.loads((usage.root.parent / ".credentials.json").read_text())
-            oauth = account.get("claudeAiOauth")
-            name = oauth.get("subscriptionType")
-            if name == "max":
-                tier = oauth.get("rateLimitTier")
-                if tier in ("default_claude_max_5x", "default_claude_max_20x"):
-                    return "Max " + tier.split("_")[-1]
-        except (OSError, ValueError, AttributeError):
-            return "Unknown"
+        name = None
+        for directory in dict.fromkeys([usage.root.parent, *(r.parent for r in usage.roots)]):
+            try:
+                account = json.loads((directory / ".credentials.json").read_text())
+                oauth = account.get("claudeAiOauth")
+                name = oauth.get("subscriptionType")
+                if name == "max":
+                    tier = oauth.get("rateLimitTier")
+                    if tier in ("default_claude_max_5x", "default_claude_max_20x"):
+                        return "Max " + tier.split("_")[-1]
+                if name:
+                    break
+            except (OSError, ValueError, AttributeError):
+                continue
     if not isinstance(name, str) or not name.strip() or not name.isprintable():
         return "Unknown"
     return name.strip().replace("_", " ").title()
 
 
-def make_usage(source, data, live=None):
+def make_usage(source, data=None, live=None):
     # Live Codex polling only for the real logs, not a --data test folder.
-    live = live if data == default_data(source) else None
+    live = live if data is None else None
     if source == "copilot":
         u = CopilotUsage(data, live)
     elif source == "antigravity":
@@ -841,7 +1178,12 @@ def read_official(now):
             return None
     else:
         try:
-            d = json.loads(OFFICIAL_FILE.read_text())
+            capture = SOURCE["usage"].capture if SOURCE["usage"] else OFFICIAL_FILE
+            if capture is None:
+                return None
+            d = json.loads(capture.read_text())
+            if not isinstance(d, dict):
+                return None
         except (OSError, ValueError):
             return None
     rl = d.get("rate_limits", d)
@@ -879,7 +1221,8 @@ def official_age():
         u = SOURCE["usage"]
         return max(0.0, time.time() - u.rl_ts.timestamp()) if u and u.rl_ts else None
     try:
-        return max(0.0, time.time() - OFFICIAL_FILE.stat().st_mtime)
+        capture = SOURCE["usage"].capture if SOURCE["usage"] else OFFICIAL_FILE
+        return max(0.0, time.time() - capture.stat().st_mtime) if capture else None
     except OSError:
         return None
 
@@ -935,17 +1278,19 @@ class View:
 
     def setup_screen(self, scr):
         self.scr = self.main = scr
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
         scr.nodelay(True)
         scr.timeout(250)
-        curses.start_color()
         try:
             curses.use_default_colors()
             self.bg = -1
         except curses.error:
             self.bg = curses.COLOR_BLACK
         self.ACCENT, self.CLOCK, self.OK, self.WARN, self.BAD = (
-            curses.color_pair(i) for i in range(1, 6))
+            curses.color_pair(i) if curses.has_colors() else 0 for i in range(1, 6))
         self.DIM = curses.A_DIM
         self.BOLD = curses.A_BOLD
         self.notice = ("", 0)
@@ -956,6 +1301,8 @@ class View:
         if name not in THEMES:
             name = "default"
         self.theme = name
+        if not curses.has_colors():
+            return
         rich = curses.COLORS >= 256
         for i, (c256, c8) in enumerate(THEMES[name], 1):
             c = c256 if rich else c8
@@ -977,7 +1324,7 @@ class View:
         names = GROUPS.get(mode, (mode,))
         self.panels = []
         for n in names:
-            root = data if data and len(names) == 1 else default_data(n)
+            root = data if data and len(names) == 1 else None
             key = (n, root)
             if key not in self.cache:
                 self.cache[key] = {"source": n, "snap": None, "last_load": 0,
@@ -1757,8 +2104,14 @@ class View:
         h, w = self.scr.getmaxyx()
         title = "Waiting for a session"
         hint = f"Watching {self.mode}  ·  q quit"
-        self.put((h - 1) // 2, max(0, (w - len(title)) // 2), title, self.ACCENT | self.BOLD)
-        self.put((h - 1) // 2 + 1, max(0, (w - len(hint)) // 2), hint, self.DIM)
+        missing = [p["source"] for p in self.panels if not p["usage"].found()]
+        lines = [title, hint]
+        if missing:
+            lines.extend(textwrap.wrap(missing_message(missing), max(1, w - 1)))
+        top = max(0, (h - len(lines)) // 2)
+        for i, line in enumerate(lines):
+            self.put(top + i, max(0, (w - len(line)) // 2), line,
+                     self.DIM if i else self.ACCENT | self.BOLD)
         self.scr.refresh()
 
     def display(self, scr):
@@ -1805,9 +2158,15 @@ class View:
                     self.resize_window(preset=k - first)
 
 
+def missing_message(names):
+    labels = {"claude": "Claude Code", "codex": "Codex", "copilot": "GitHub Copilot",
+              "antigravity": "Antigravity"}
+    return "No data found yet for " + ", ".join(labels[n] for n in names) + "."
+
+
 def once_line(source, args, data=None):
     """The --once summary for one tool."""
-    u = make_usage(source, data or default_data(source), "once")
+    u = make_usage(source, data, "once")
     u.reload()
     prefix = f"Plan: {subscription(u)}  "
     if source == "copilot":
@@ -1867,11 +2226,32 @@ def main():
     ap.add_argument("--data", default=None,
                     help="logs folder for a single tool")
     ap.add_argument("--once", action="store_true", help="print a one-line summary and exit")
+    ap.add_argument("--no-hook", action="store_true", help="skip automatic Claude status line installation")
+    ap.add_argument("--remove-hook", action="store_true", help="restore the previous Claude status line and disable installation")
+    ap.add_argument("--statusline-hook", nargs="?", const="null", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.statusline_hook is not None:
+        return statusline_hook(json.loads(args.statusline_hook))
 
     if args.themes:
         print("  ".join(THEMES))
         return
+    cfg = load_config()
+    try:
+        if args.remove_hook:
+            manage_hook(remove=True)
+            cfg["auto_hook"] = False
+            atomic_write(CONFIG_FILE.resolve(), (json.dumps(cfg, indent=2) + "\n").encode())
+            return
+        if (not args.no_hook and not args.data and cfg.get("auto_hook", True)
+                and cli_path("claude")
+                and manage_hook()):
+            print("ccwatch installed the Claude status line hook (undo with --remove-hook).", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ccwatch could not update Claude hook settings: {exc}", file=sys.stderr)
+        if args.remove_hook:
+            return 1
+
     if args.theme:
         cfg = load_config()
         cfg["theme"] = args.theme
@@ -1886,13 +2266,26 @@ def main():
         args.tzinfo = datetime.now().astimezone().tzinfo
         args.tzname = datetime.now().astimezone().tzname()
 
-    if args.once:
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and os.getenv("TERM") not in (None, "", "dumb")
+    if interactive and not args.once:
+        try:
+            curses.setupterm()
+        except curses.error:
+            interactive = False
+    if args.once or not interactive:
         names = GROUPS.get(args.source, (args.source,))
+        missing = []
+        printed = False
         for n in names:
             line = once_line(n, args, args.data if len(names) == 1 else None)
             if line is None:
+                if not SOURCE["usage"].found():
+                    missing.append(n)
                 continue
+            printed = True
             print(f"{n:<12}{line}" if len(names) > 1 else line)
+        if not printed and missing:
+            print(missing_message(missing))
         return
 
     os.environ.setdefault("ESCDELAY", "25")
