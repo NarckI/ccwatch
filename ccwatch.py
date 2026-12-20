@@ -573,7 +573,6 @@ class CodexUsage(Usage):
         self.live = None         # (rl, ts) from the last successful poll
         self._lock = threading.Lock()
         self._thread = None
-        self.first_poll = threading.Event()
 
     def fetch_live(self, timeout=15):
         """Ask `codex app-server` (stdio JSON-RPC) for account/rateLimits/read,
@@ -636,7 +635,6 @@ class CodexUsage(Usage):
             if rl:
                 with self._lock:
                     self.live = (rl, datetime.now(timezone.utc))
-            self.first_poll.set()
             time.sleep(LIVE_EVERY)
 
     def reload(self):
@@ -1752,16 +1750,16 @@ class View:
 
     def run(self):
         self.refresh_all(force=True)
-        if not self.visible():
-            # A remote window may be missing from the local logs.
-            for panel in self.panels:
-                usage = panel["usage"]
-                if isinstance(usage, CodexUsage) and usage.live_mode == "bg":
-                    usage.first_poll.wait(16)
-                    self.use(panel)
-                    self.refresh_data(force=True)
-        if self.visible():
-            curses.wrapper(self.display)
+        curses.wrapper(self.display)
+
+    def draw_idle(self):
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        title = "Waiting for a session"
+        hint = f"Watching {self.mode}  ·  q quit"
+        self.put((h - 1) // 2, max(0, (w - len(title)) // 2), title, self.ACCENT | self.BOLD)
+        self.put((h - 1) // 2 + 1, max(0, (w - len(hint)) // 2), hint, self.DIM)
+        self.scr.refresh()
 
     def display(self, scr):
         self.setup_screen(scr)
@@ -1769,8 +1767,8 @@ class View:
             self.refresh_all()
             visible = self.visible()
             if not visible:
-                return
-            if len(visible) > 1:
+                self.draw_idle()
+            elif len(visible) > 1:
                 self.draw_panels(visible)
             else:
                 self.use(visible[0])

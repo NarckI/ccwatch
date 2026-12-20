@@ -6,6 +6,29 @@ import ccwatch as watch
 
 
 class FocusTests(unittest.TestCase):
+    def test_idle_start_session_and_return_to_idle(self):
+        view = watch.View.__new__(watch.View)
+        view.scr = Mock()
+        view.scr.getmaxyx.return_value = (15, 33)
+        view.scr.getch.side_effect = [-1, -1, ord("q")]
+        view.mode = "all"
+        view.ACCENT, view.BOLD, view.DIM = 1, 2, 4
+        view.panels = [dict(source="copilot", usage=Mock(sessions=[]))]
+        view.setup_screen = Mock()
+        view.auto_fit = Mock()
+        view.draw = Mock()
+        view.use = Mock()
+        sessions = iter([[], [], ["session"], []])
+
+        def refresh(force=False):
+            view.panels[0]["usage"].sessions = next(sessions)
+
+        view.refresh_all = refresh
+        with patch.object(watch.curses, "wrapper", lambda display: display(view.scr)):
+            view.run()
+        view.draw.assert_called_once()
+        self.assertEqual(view.scr.refresh.call_count, 2)
+
     def render(self, h, w, official, focus=True, layout="auto", gauge="circle"):
         view = watch.View.__new__(watch.View)
         view.scr = Mock()
